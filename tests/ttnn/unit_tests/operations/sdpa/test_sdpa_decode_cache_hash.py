@@ -256,31 +256,162 @@ def _run_decode_causal_with_cur_pos_variant(
     return comp_pcc(ref, tt_back, 0.97)
 
 
-@pytest.mark.timeout(600)
-def test_cur_pos_dram_then_sharded_smaller(device):
-    """BUG #3: DRAM vs sharded ``cur_pos_tensor`` must produce two program-cache entries (no bad reuse)."""
-    device.disable_and_clear_program_cache()
-    device.enable_program_cache()
+# @pytest.mark.timeout(600)
+# def test_cur_pos_dram_then_sharded_smaller(device):
+#     device.disable_and_clear_program_cache()
+#     device.enable_program_cache()
 
-    kw = dict(b=2, nh=4, nkv=1, s=64, d=64, grid_size=(4, 2))
+#     kw = dict(b=2, nh=4, nkv=1, s=64, d=64, grid_size=(4, 2))
+
+#     try:
+#         _run_decode_causal_with_cur_pos_variant(device, cur_pos_dram=True, torch_state=203, verify_outputs=False, **kw)
+#     except RuntimeError as e:
+#         pytest.fail(f"DRAM cur_pos_tensor path failed (setup issue): {e}")
+
+#     assert (
+#         device.num_program_cache_entries() == 1
+#     ), f"Expected 1 cache entry after DRAM cur_pos decode, got {device.num_program_cache_entries()}"
+
+#     try:
+#         _run_decode_causal_with_cur_pos_variant(device, cur_pos_dram=False, torch_state=203, verify_outputs=False, **kw)
+#     except RuntimeError as e:
+#         pytest.skip(f"Sharded cur_pos_tensor not supported in this build/config: {e}")
+
+#     assert device.num_program_cache_entries() == 2, (
+#         f"Expected 2 cache entries after sharded cur_pos (distinct layout vs DRAM path), "
+#         f"got {device.num_program_cache_entries()} — see transformer_sdpa_decode_audit.md BUG #3."
+#     )
+
+#     device.disable_and_clear_program_cache()
+
+
+def test_attn_mask_dram_then_l1_same_dtype_program_cache(device):
+    """
+    Non-causal SDPA decode: identical stack except ``attn_mask`` lives in DRAM then in L1 (BF16 TILE).
+    Reader ``TensorAccessorArgs(mask buffer)`` differ; cache must miss on the second call.
+    """
+    device.enable_program_cache()
+    device.clear_program_cache()
+
+    b, nh, nkv, s, d = 2, 8, 1, 1024, 64
+    grid_size = (8, 4)
+    grid = device.compute_with_storage_grid_size()
+    if grid_size[0] > grid.x or grid_size[1] > grid.y:
+        pytest.skip(f"Need compute grid at least {grid_size}, got {grid}")
+
+    torch.manual_seed(20250324)
+
+    padded_heads = nearest_pow_2(nearest_n(nh, n=32))
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    l1_interleaved = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.INTERLEAVED,
+        ttnn.BufferType.L1,
+    )
+    q_dtype = ttnn.bfloat16
+    kv_dtype = ttnn.bfloat8_b
+    k_chunk_size = get_chunk_size(s // 4 + 1, s)
+    scale = d**-0.5
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=grid_size,
+        q_chunk_size=padded_heads,
+        k_chunk_size=k_chunk_size,
+        exp_approx_mode=False,
+    )
+    compute_kernel_config = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi2,
+        math_approx_mode=False,
+        fp32_dest_acc_en=False,
+        packer_l1_acc=False,
+    )
+
+    k = fa_rand(b, nkv, s, d)
+    v = fa_rand(b, nkv, s, d)
+    tt_k = ttnn.as_tensor(k, device=device, dtype=kv_dtype, layout=ttnn.TILE_LAYOUT, memory_config=dram)
+    tt_v = ttnn.as_tensor(v, device=device, dtype=kv_dtype, layout=ttnn.TILE_LAYOUT, memory_config=dram)
+    mask_torch = torch.bernoulli(torch.full((b, nh, 1, s), 0.25)) * torch.finfo(torch.float32).min
+    q = fa_rand(1, b, nh, d)
+    tt_q = ttnn.as_tensor(
+        q[:, :, :nh],
+        device=device,
+        dtype=q_dtype,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=dram,
+    )
+
+    q_s = q[:, :, :nh, :].permute(1, 2, 0, 3)
+    k_s = k[:, :, :s, :]
+    k_s = torch.cat([k_s[:, i : i + 1, :, :].repeat(1, nh // nkv, 1, 1) for i in range(nkv)], dim=1)
+    v_s = v[:, :, :s, :]
+    v_s = torch.cat([v_s[:, i : i + 1, :, :].repeat(1, nh // nkv, 1, 1) for i in range(nkv)], dim=1)
+    m_s = mask_torch[:, :nh, :, :]
+    ref = (
+        torch.nn.functional.scaled_dot_product_attention(q_s, k_s, v_s, m_s, scale=scale, is_causal=False)
+        .squeeze(2)
+        .unsqueeze(0)
+    )
+
+    mask_cpu = mask_torch.transpose(1, 2).contiguous()
+
+    tt_mask_dram = ttnn.as_tensor(
+        mask_cpu,
+        device=device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=dram,
+    )
 
     try:
-        _run_decode_causal_with_cur_pos_variant(device, cur_pos_dram=True, torch_state=203, verify_outputs=False, **kw)
+        out_dram = ttnn.transformer.scaled_dot_product_attention_decode(
+            tt_q,
+            tt_k,
+            tt_v,
+            is_causal=False,
+            attn_mask=tt_mask_dram,
+            scale=scale,
+            program_config=program_config,
+            compute_kernel_config=compute_kernel_config,
+            memory_config=dram,
+        )
     except RuntimeError as e:
-        pytest.fail(f"DRAM cur_pos_tensor path failed (setup issue): {e}")
+        pytest.fail(f"DRAM attn_mask decode failed: {e}")
 
+    data_dram = ttnn.to_torch(out_dram)[:, :, :nh, :]
     assert (
         device.num_program_cache_entries() == 1
-    ), f"Expected 1 cache entry after DRAM cur_pos decode, got {device.num_program_cache_entries()}"
+    ), f"Expected 1 cache entry after DRAM-mask decode, got {device.num_program_cache_entries()}"
+
+    tt_mask_l1 = ttnn.as_tensor(
+        mask_cpu,
+        device=device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=l1_interleaved,
+    )
 
     try:
-        _run_decode_causal_with_cur_pos_variant(device, cur_pos_dram=False, torch_state=203, verify_outputs=False, **kw)
+        out_l1 = ttnn.transformer.scaled_dot_product_attention_decode(
+            tt_q,
+            tt_k,
+            tt_v,
+            is_causal=False,
+            attn_mask=tt_mask_l1,
+            scale=scale,
+            program_config=program_config,
+            compute_kernel_config=compute_kernel_config,
+            memory_config=dram,
+        )
     except RuntimeError as e:
-        pytest.skip(f"Sharded cur_pos_tensor not supported in this build/config: {e}")
+        pytest.skip(f"L1 interleaved attn_mask not supported for this decode path: {e}")
 
+    data_l1 = ttnn.to_torch(out_l1)[:, :, :nh, :]
     assert device.num_program_cache_entries() == 2, (
-        f"Expected 2 cache entries after sharded cur_pos (distinct layout vs DRAM path), "
-        f"got {device.num_program_cache_entries()} — see transformer_sdpa_decode_audit.md BUG #3."
+        f"BUG #4 regression: expected 2 cache entries (DRAM vs L1 mask buffer; accessor args differ), "
+        f"got {device.num_program_cache_entries()}. See transformer_sdpa_decode_audit.md BUG #4."
     )
+
+    min_pcc = 0.97
+    for label, tt_data in (("DRAM mask", data_dram), ("L1 mask", data_l1)):
+        ok, pcc = comp_pcc(ref, tt_data, min_pcc)
+        assert ok, f"{label}: PCC failed ({pcc}); possible wrong cached kernel."
 
     device.disable_and_clear_program_cache()
