@@ -482,8 +482,8 @@ inline auto invoke_binary_ng_impl(
     }
 
     // RM is never BFLOAT8 or BFLOAT4 so we can assume it goes in here.
-    const auto input_a_rm = detail::is_layout_or_scalar(lhs, Layout::ROW_MAJOR);
-    const auto input_b_rm = detail::is_layout_or_scalar(rhs, Layout::ROW_MAJOR);
+    const auto input_a_rm = operations::binary::detail::is_layout_or_scalar(lhs, Layout::ROW_MAJOR);
+    const auto input_b_rm = operations::binary::detail::is_layout_or_scalar(rhs, Layout::ROW_MAJOR);
 
     if (input_a_rm and input_b_rm) {
         // we don't support to_layout with optional output tensor
@@ -492,8 +492,8 @@ inline auto invoke_binary_ng_impl(
             "Optional output tensor with Row Major input is not supported right now for Elementwise "
             "operations");
     }
-    const auto input_a = detail::to_layout(lhs, Layout::TILE);
-    const auto input_b = detail::to_layout(rhs, Layout::TILE);
+    const auto input_a = operations::binary::detail::to_layout(lhs, Layout::TILE);
+    const auto input_b = operations::binary::detail::to_layout(rhs, Layout::TILE);
 
     auto result = ttnn::prim::binary_ng(
         input_a,
@@ -513,7 +513,7 @@ inline auto invoke_binary_ng_impl(
     // since there's no consensus here, avoiding the conversion if we have an excuse to is likely the best option
     // since it leads to better perf
     if (input_a_rm and input_b_rm) {
-        return detail::to_layout(result, Layout::ROW_MAJOR);
+        return operations::binary::detail::to_layout(result, Layout::ROW_MAJOR);
     }
 
     return result;
