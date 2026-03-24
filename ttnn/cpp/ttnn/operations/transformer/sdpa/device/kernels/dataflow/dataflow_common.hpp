@@ -9,6 +9,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include <tt-metalium/constants.hpp>
 #include "api/debug/assert.h"
+#include "cpp/ttnn/operations/transformer/sdpa/device/kernels/zigzag_balancing.hpp"
 
 template <uint32_t tile_bytes, uint32_t num_readers>
 constexpr uint32_t get_barrier_read_threshold() {
@@ -901,8 +902,8 @@ struct PaddedAddrGenerator {
 };
 
 struct Slice {
-    uint32_t d0;        // batch dimension
-    uint32_t d1;        // head dimension
+    uint32_t d0;  // batch dimension
+    uint32_t d1;  // head dimension
 
     uint32_t d2_start;  // sequence start
     uint32_t d2_end;    // sequence end

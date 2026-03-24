@@ -365,7 +365,8 @@ void kernel_main() {
     constexpr bool local_n_has_padding = local_padded_Nt % Sk_chunk_t != 0;
     constexpr bool global_n_has_padding = logical_n % (Sk_chunk_t * tt::constants::TILE_HEIGHT) != 0;
     constexpr bool joint_has_padding = L > 0 && L % (Sk_chunk_t * tt::constants::TILE_HEIGHT) != 0;
-    constexpr bool needs_lightweight_mask = (local_n_has_padding || global_n_has_padding || joint_has_padding) && !is_causal;
+    constexpr bool needs_lightweight_mask =
+        (local_n_has_padding || global_n_has_padding || joint_has_padding) && !is_causal;
     if constexpr (needs_lightweight_mask) {
         generate_lightweight_mask_tiles<global_n_partial_col, joint_l_partial_col, cb_mask_in>();
     }
@@ -434,7 +435,17 @@ void kernel_main() {
             const bool is_last_ring_iter = (ring_iter == last_active_ring_iter);
             const bool single_q_chunk = (global_q_end - global_q_start == 1);
 
-            for (uint32_t global_q_chunk = global_q_start; global_q_chunk < global_q_end; ++global_q_chunk) {
+            for (uint32_t q_iter = 0; q_iter + global_q_start < global_q_end; ++q_iter) {
+                // Linear flat index for this iteration
+                uint32_t linear_flat = global_q_start + q_iter;
+
+#if defined ZIGZAG_Q_BALANCING
+                // Apply per-head zigzag for load balancing
+                uint32_t global_q_chunk = linear_to_zigzag(linear_flat, num_q_chunks);
+#else
+                uint32_t global_q_chunk = linear_flat;
+#endif
+
                 const uint32_t nb = global_q_chunk / (NH * num_q_chunks);
                 const uint32_t nq = (global_q_chunk % (NH * num_q_chunks)) / num_q_chunks;
                 const uint32_t q_chunk = global_q_chunk % num_q_chunks;
@@ -493,7 +504,17 @@ void kernel_main() {
             }
             noc_async_write_barrier();
         } else {
-            for (uint32_t global_q_chunk = global_q_start; global_q_chunk < global_q_end; ++global_q_chunk) {
+            for (uint32_t q_iter = 0; q_iter + global_q_start < global_q_end; ++q_iter) {
+                // Linear flat index for this iteration
+                uint32_t linear_flat = global_q_start + q_iter;
+
+#if defined ZIGZAG_Q_BALANCING
+                // Apply per-head zigzag for load balancing
+                uint32_t global_q_chunk = linear_to_zigzag(linear_flat, num_q_chunks);
+#else
+                uint32_t global_q_chunk = linear_flat;
+#endif
+
                 // global_q_chunk is index into `B * NH * num_q_chunks`. Need to get nb, nq, q_chunk from this.
                 const uint32_t nb = global_q_chunk / (NH * num_q_chunks);
                 const uint32_t nq = (global_q_chunk % (NH * num_q_chunks)) / num_q_chunks;
