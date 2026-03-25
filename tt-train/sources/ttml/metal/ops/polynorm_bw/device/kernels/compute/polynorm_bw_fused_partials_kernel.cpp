@@ -328,39 +328,54 @@ void accumulate_dw2_for_row() {
     constexpr uint32_t reg_sum = 3U;
 
     bool first_tile = true;
-    cb_wait_front(cb_inv_rms_x, onetile);
     tile_regs_acquire();
-    unary_bcast_init<BroadcastType::COL>(cb_inv_rms_x, cb_inv_rms_x);
-    unary_bcast<BroadcastType::COL>(cb_inv_rms_x, 0, reg_inv);
     for (uint32_t col = 0; col < num_inner; col += block_size) {
         const uint32_t current_block_size = std::min(block_size, num_inner - col);
-        cb_wait_front(cb_input_pass_3, block_size);
-        cb_wait_front(cb_dL_dout_pass_1, block_size);
+        cb_wait_front(cb_input_pass_5, block_size);
+        cb_wait_front(cb_dL_dout_pass_3, block_size);
         for (uint32_t block_idx = 0; block_idx < current_block_size; ++block_idx) {
-            copy_tile_init(cb_input_pass_3);
-            copy_tile(cb_input_pass_3, block_idx, reg_x);
-            copy_tile_init(cb_dL_dout_pass_1);
-            copy_tile(cb_dL_dout_pass_1, block_idx, reg_dout);
+            reconfig_data_format_srca(cb_input_pass_5);
+            copy_tile_init(cb_input_pass_5);
+            copy_tile(cb_input_pass_5, block_idx, reg_x);
+            reconfig_data_format_srca(cb_dL_dout_pass_3);
+            copy_tile_init(cb_dL_dout_pass_3);
+            copy_tile(cb_dL_dout_pass_3, block_idx, reg_dout);
+            reconfig_data_format(cb_input_pass_5, cb_dL_dout_pass_3);
             mul_binary_tile_init();
             mul_binary_tile(reg_x, reg_dout, reg_dout);
-            mul_binary_tile(reg_dout, reg_inv, reg_dout);
             if (first_tile) {
-                copy_tile_init(cb_dL_dout_pass_1);
-                copy_tile(cb_dL_dout_pass_1, block_idx, reg_sum);
-                mul_binary_tile(reg_x, reg_sum, reg_sum);
-                mul_binary_tile(reg_sum, reg_inv, reg_sum);
+                sub_binary_tile_init();
+                sub_binary_tile(reg_sum, reg_sum, reg_sum);
+                add_binary_tile_init();
+                add_binary_tile(reg_sum, reg_dout, reg_sum);  // reg_sum = reg_dout
                 first_tile = false;
             } else {
                 add_binary_tile_init();
                 add_binary_tile(reg_sum, reg_dout, reg_sum);
             }
         }
-        cb_pop_front(cb_input_pass_3, block_size);
-        cb_pop_front(cb_dL_dout_pass_1, block_size);
+        cb_pop_front(cb_input_pass_5, block_size);
+        cb_pop_front(cb_dL_dout_pass_3, block_size);
     }
     tile_regs_commit();
+
     pack_and_push(reg_sum, cb_sum_x2);
-    reduce_sum_to_scalar(cb_sum_x2, cb_sum_scale_1);
+    reduce_sum_to_scalar(cb_sum_x2, cb_sum_x2);
+
+    cb_wait_front(cb_sum_x2, onetile);
+    cb_wait_front(cb_inv_rms_x, onetile);
+    tile_regs_acquire();
+    reconfig_data_format_srca(cb_sum_x2);
+    copy_tile_init(cb_sum_x2);
+    copy_tile(cb_sum_x2, 0, reg_sum);
+    unary_bcast_init<BroadcastType::COL>(cb_inv_rms_x, cb_inv_rms_x);
+    unary_bcast<BroadcastType::COL>(cb_inv_rms_x, 0, reg_inv);
+    reconfig_data_format(cb_sum_x2, cb_inv_rms_x);
+    mul_binary_tile_init();
+    mul_binary_tile(reg_sum, reg_inv, reg_sum);
+    tile_regs_commit();
+    pack_and_push(reg_sum, cb_sum_scale_1);
+    cb_pop_front(cb_sum_x2, onetile);
 }
 
 void accumulate_dw1_for_row() {
@@ -419,21 +434,37 @@ void accumulate_dw0_for_row() {
     unary_bcast<BroadcastType::COL>(cb_inv_rms_x3, 0, reg_inv);
     for (uint32_t col = 0; col < num_inner; col += block_size) {
         const uint32_t current_block_size = std::min(block_size, num_inner - col);
-        cb_wait_front(cb_input_pass_5, block_size);
-        cb_wait_front(cb_dL_dout_pass_3, block_size);
+        cb_wait_front(cb_input_pass_3, block_size);
+        cb_wait_front(cb_dL_dout_pass_1, block_size);
         for (uint32_t block_idx = 0; block_idx < current_block_size; ++block_idx) {
-            copy_tile_init(cb_input_pass_5);
-            copy_tile(cb_input_pass_5, block_idx, reg_x);
-            copy_tile_init(cb_dL_dout_pass_3);
-            copy_tile(cb_dL_dout_pass_3, block_idx, reg_dout);
+            reconfig_data_format_srca(cb_input_pass_3);
+            copy_tile_init(cb_input_pass_3);
+            copy_tile(cb_input_pass_3, block_idx, reg_x);
+            reconfig_data_format_srca(cb_dL_dout_pass_1);
+            copy_tile_init(cb_dL_dout_pass_1);
+            copy_tile(cb_dL_dout_pass_1, block_idx, reg_dout);
             mul_binary_tile_init();
-            mul_binary_tile(reg_x, reg_x, reg_x);
+            // x^3 in reg_x while preserving reg_sum accumulator
+            mul_binary_tile(reg_x, reg_x, reg_dout);  // x^2
+            mul_binary_tile(reg_dout, reg_x, reg_x);  // x^3
+            reconfig_data_format_srca(cb_dL_dout_pass_1);
+            copy_tile_init(cb_dL_dout_pass_1);
+            copy_tile(cb_dL_dout_pass_1, block_idx, reg_dout);
+            reconfig_data_format(cb_input_pass_3, cb_dL_dout_pass_1);
+            mul_binary_tile_init();
             mul_binary_tile(reg_x, reg_dout, reg_dout);
+            reconfig_data_format(cb_dL_dout_pass_1, cb_inv_rms_x3);
+            mul_binary_tile_init();
             mul_binary_tile(reg_dout, reg_inv, reg_dout);
             if (first_tile) {
-                copy_tile_init(cb_dL_dout_pass_3);
-                copy_tile(cb_dL_dout_pass_3, block_idx, reg_sum);
+                reconfig_data_format_srca(cb_dL_dout_pass_1);
+                copy_tile_init(cb_dL_dout_pass_1);
+                copy_tile(cb_dL_dout_pass_1, block_idx, reg_sum);
+                reconfig_data_format(cb_input_pass_3, cb_dL_dout_pass_1);
+                mul_binary_tile_init();
                 mul_binary_tile(reg_x, reg_sum, reg_sum);
+                reconfig_data_format(cb_dL_dout_pass_1, cb_inv_rms_x3);
+                mul_binary_tile_init();
                 mul_binary_tile(reg_sum, reg_inv, reg_sum);
                 first_tile = false;
             } else {
@@ -441,8 +472,8 @@ void accumulate_dw0_for_row() {
                 add_binary_tile(reg_sum, reg_dout, reg_sum);
             }
         }
-        cb_pop_front(cb_input_pass_5, block_size);
-        cb_pop_front(cb_dL_dout_pass_3, block_size);
+        cb_pop_front(cb_input_pass_3, block_size);
+        cb_pop_front(cb_dL_dout_pass_1, block_size);
     }
     tile_regs_commit();
     pack_and_push(reg_sum, cb_sum_x6);
@@ -504,12 +535,16 @@ void emit_packed_partials_for_row() {
         constexpr uint32_t reg1 = 1U;
         constexpr uint32_t reg2 = 2U;
         constexpr uint32_t reg3 = 3U;
+        reconfig_data_format_srca(cb_inv_rms_x);
         copy_tile_init(cb_inv_rms_x);
         copy_tile(cb_inv_rms_x, 0, reg0);
+        reconfig_data_format_srca(cb_inv_rms_x2);
         copy_tile_init(cb_inv_rms_x2);
         copy_tile(cb_inv_rms_x2, 0, reg1);
+        reconfig_data_format_srca(cb_inv_rms_x3);
         copy_tile_init(cb_inv_rms_x3);
         copy_tile(cb_inv_rms_x3, 0, reg2);
+        reconfig_data_format_srca(cb_one);
         copy_tile_init(cb_one);
         copy_tile(cb_one, 0, reg3);
         sub_binary_tile_init();
@@ -548,12 +583,16 @@ void emit_packed_partials_for_row() {
     constexpr uint32_t reg1 = 1U;
     constexpr uint32_t reg2 = 2U;
     constexpr uint32_t reg3 = 3U;
+    reconfig_data_format_srca(cb_sum_scale_3);
     copy_tile_init(cb_sum_scale_3);
     copy_tile(cb_sum_scale_3, 0, reg0);
+    reconfig_data_format_srca(cb_sum_scale_2);
     copy_tile_init(cb_sum_scale_2);
     copy_tile(cb_sum_scale_2, 0, reg1);
+    reconfig_data_format_srca(cb_sum_scale_1);
     copy_tile_init(cb_sum_scale_1);
     copy_tile(cb_sum_scale_1, 0, reg2);
+    reconfig_data_format_srca(cb_inv_rms_x);
     copy_tile_init(cb_inv_rms_x);
     copy_tile(cb_inv_rms_x, 0, reg3);
     tile_regs_commit();
