@@ -59,6 +59,7 @@ bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b) {
         case BinaryOpType::MINIMUM:
         case BinaryOpType::XLOGY:
         case BinaryOpType::FMOD:
+        case BinaryOpType::REMAINDER:
         case BinaryOpType::POWER: return true;
         default: return false;
     }
