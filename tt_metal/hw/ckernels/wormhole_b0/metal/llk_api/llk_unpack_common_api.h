@@ -169,9 +169,9 @@ inline void llk_unpack_reconfig_data_format_srca(
     std::uint32_t old_srca_operand_id = get_operand_id(srca_old_operand);
     std::uint32_t new_srca_operand_id = get_operand_id(srca_new_operand);
 
-    if (should_reconfigure_cbs(srca_old_operand, srca_new_operand)) {
+    if constexpr (dim_stride_target != p_dim_stride_target::IGNORE) {
         llk_unpack_reconfig_data_format_srca<is_fp32_dest_acc_en, to_from_int8, dim_stride_target>(srca_new_operand);
-    } else if constexpr (dim_stride_target != p_dim_stride_target::IGNORE) {
+    } else if (should_reconfigure_cbs(srca_old_operand, srca_new_operand)) {
         llk_unpack_reconfig_data_format_srca<is_fp32_dest_acc_en, to_from_int8, dim_stride_target>(srca_new_operand);
     }
 }
@@ -186,9 +186,9 @@ inline void llk_unpack_reconfig_data_format_srcb(
     std::uint32_t old_srcb_operand_id = get_operand_id(srcb_old_operand);
     std::uint32_t new_srcb_operand_id = get_operand_id(srcb_new_operand);
 
-    if (should_reconfigure_cbs(srcb_old_operand, srcb_new_operand)) {
+    if constexpr (dim_stride_target != p_dim_stride_target::IGNORE) {
         llk_unpack_reconfig_data_format_srcb<is_fp32_dest_acc_en, to_from_int8, dim_stride_target>(srcb_new_operand);
-    } else if constexpr (dim_stride_target != p_dim_stride_target::IGNORE) {
+    } else if (should_reconfigure_cbs(srcb_old_operand, srcb_new_operand)) {
         llk_unpack_reconfig_data_format_srcb<is_fp32_dest_acc_en, to_from_int8, dim_stride_target>(srcb_new_operand);
     }
 }
