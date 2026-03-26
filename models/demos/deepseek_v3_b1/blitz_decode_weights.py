@@ -1475,10 +1475,12 @@ class BlitzDecodeWeights:
                     assignment_flat = bspm_data["codes"][i, proj_idx]  # Already remapped to tt-metal format
                     assignment = assignment_flat.reshape(tiles_h, tiles_w)
 
+                    # Shuffle tiles to DRAM column-major read order (same as uniform bfloat4_b path)
+                    w_shuffled = BlitzDecodeWeights._shuffle_dram_tiles(w.unsqueeze(0), tile_w, num_banks).squeeze(0)
+
                     # Create CompressedTensor with BSPM assignment
-                    # Note: CompressedTensor expects non-shuffled weights and handles packing internally
                     ct = CompressedTensor.from_bspm(
-                        w.float(),  # CompressedTensor expects float32
+                        w_shuffled.float(),
                         assignment,
                         device=device_for_torch,
                         memory_config=mem_config,
