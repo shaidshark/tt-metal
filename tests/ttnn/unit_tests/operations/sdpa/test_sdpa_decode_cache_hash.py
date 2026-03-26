@@ -285,6 +285,46 @@ def _run_decode_causal_with_cur_pos_variant(
 #     device.disable_and_clear_program_cache()
 
 
+@pytest.mark.timeout(600)
+def test_cur_pos_dram_then_sharded_program_cache_bug4_proxy(device):
+    """
+    BUG #4 proxy on the cur_pos accessor path:
+    keep decode math fixed, but place ``cur_pos_tensor`` on DRAM then L1 height-sharded.
+    Reader TensorAccessorArgs(pos buffer) differ, so program cache must miss on second run.
+    """
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+
+    kw = dict(b=2, nh=4, nkv=1, s=64, d=64, grid_size=(4, 2))
+
+    try:
+        ok_dram, pcc_dram = _run_decode_causal_with_cur_pos_variant(
+            device, cur_pos_dram=True, torch_state=203, verify_outputs=True, **kw
+        )
+    except RuntimeError as e:
+        pytest.fail(f"DRAM cur_pos_tensor path failed (setup issue): {e}")
+
+    assert ok_dram, f"DRAM cur_pos baseline PCC too low: {pcc_dram}"
+    assert (
+        device.num_program_cache_entries() == 1
+    ), f"Expected 1 cache entry after DRAM cur_pos decode, got {device.num_program_cache_entries()}"
+
+    try:
+        ok_shard, pcc_shard = _run_decode_causal_with_cur_pos_variant(
+            device, cur_pos_dram=False, torch_state=203, verify_outputs=True, **kw
+        )
+    except RuntimeError as e:
+        pytest.skip(f"Sharded cur_pos_tensor not supported in this build/config: {e}")
+
+    assert ok_shard, f"Sharded cur_pos PCC too low (possible wrong cached program): {pcc_shard}"
+    assert device.num_program_cache_entries() == 2, (
+        "BUG #4 (cur_pos accessor proxy): expected 2 cache entries after DRAM->L1-sharded cur_pos change, "
+        f"got {device.num_program_cache_entries()}."
+    )
+
+    device.disable_and_clear_program_cache()
+
+
 def test_attn_mask_dram_then_l1_same_dtype_program_cache(device):
     """
     Non-causal SDPA decode: identical stack except ``attn_mask`` lives in DRAM then in L1 (BF16 TILE).
@@ -413,5 +453,103 @@ def test_attn_mask_dram_then_l1_same_dtype_program_cache(device):
     for label, tt_data in (("DRAM mask", data_dram), ("L1 mask", data_l1)):
         ok, pcc = comp_pcc(ref, tt_data, min_pcc)
         assert ok, f"{label}: PCC failed ({pcc}); possible wrong cached kernel."
+
+    device.disable_and_clear_program_cache()
+
+
+def _run_decode_non_causal_with_bkv_variant(device, *, b: int, nh: int, nkv: int, s: int, d: int):
+    """Non-causal decode used by BUG #5 scenario tests."""
+    grid_size = (8, 4)
+    grid = device.compute_with_storage_grid_size()
+    if grid_size[0] > grid.x or grid_size[1] > grid.y:
+        pytest.skip(f"Need compute grid at least {grid_size}, got {grid}")
+
+    padded_heads = nearest_pow_2(nearest_n(nh, n=32))
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    q_dtype = ttnn.bfloat16
+    kv_dtype = ttnn.bfloat8_b
+    k_chunk_size = get_chunk_size(s // 4 + 1, s)
+    scale = d**-0.5
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=grid_size,
+        q_chunk_size=padded_heads,
+        k_chunk_size=k_chunk_size,
+        exp_approx_mode=False,
+    )
+    compute_kernel_config = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi2,
+        math_approx_mode=False,
+        fp32_dest_acc_en=False,
+        packer_l1_acc=False,
+    )
+
+    k = fa_rand(b, nkv, s, d)
+    v = fa_rand(b, nkv, s, d)
+    q = fa_rand(1, b, nh, d)
+    mask_torch = torch.bernoulli(torch.full((b, nh, 1, s), 0.25)) * torch.finfo(torch.float32).min
+
+    tt_q = ttnn.as_tensor(q[:, :, :nh], device=device, dtype=q_dtype, layout=ttnn.TILE_LAYOUT, memory_config=dram)
+    tt_k = ttnn.as_tensor(k, device=device, dtype=kv_dtype, layout=ttnn.TILE_LAYOUT, memory_config=dram)
+    tt_v = ttnn.as_tensor(v, device=device, dtype=kv_dtype, layout=ttnn.TILE_LAYOUT, memory_config=dram)
+    tt_mask = ttnn.as_tensor(
+        mask_torch.transpose(1, 2).contiguous(),
+        device=device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=dram,
+    )
+
+    out = ttnn.transformer.scaled_dot_product_attention_decode(
+        tt_q,
+        tt_k,
+        tt_v,
+        is_causal=False,
+        attn_mask=tt_mask,
+        scale=scale,
+        program_config=program_config,
+        compute_kernel_config=compute_kernel_config,
+        memory_config=dram,
+    )
+    out_torch = ttnn.to_torch(out)[:, :, :nh, :]
+
+    q_s = q[:, :, :nh, :].permute(1, 2, 0, 3)
+    k_s = k[:, :, :s, :]
+    k_s = torch.cat([k_s[:, i : i + 1, :, :].repeat(1, nh // nkv, 1, 1) for i in range(nkv)], dim=1)
+    v_s = v[:, :, :s, :]
+    v_s = torch.cat([v_s[:, i : i + 1, :, :].repeat(1, nh // nkv, 1, 1) for i in range(nkv)], dim=1)
+    ref = (
+        torch.nn.functional.scaled_dot_product_attention(
+            q_s, k_s, v_s, mask_torch[:, :nh, :, :], scale=scale, is_causal=False
+        )
+        .squeeze(2)
+        .unsqueeze(0)
+    )
+    return comp_pcc(ref, out_torch, 0.97)
+
+
+def test_share_cache_nullopt_bkv_relation_change(device):
+    """
+    BUG #5 scenario:
+    keep share_cache unset (nullopt) in both runs, but change Q/KV batch relationship:
+    run1 B=8,Bkv=8 then run2 B=8,Bkv=1. Program cache must not incorrectly reuse.
+    """
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+
+    torch.manual_seed(20250325)
+
+    # Python API has no explicit share_cache arg for decode; omitting it maps to C++ optional=nullopt.
+    ok1, pcc1 = _run_decode_non_causal_with_bkv_variant(device, b=8, nh=8, nkv=8, s=256, d=64)
+    assert ok1, f"Run1 PCC too low: {pcc1}"
+    assert (
+        device.num_program_cache_entries() == 1
+    ), f"Expected 1 cache entry after run1 (B=8,Bkv=8, share_cache=None), got {device.num_program_cache_entries()}"
+
+    ok2, pcc2 = _run_decode_non_causal_with_bkv_variant(device, b=8, nh=8, nkv=1, s=256, d=64)
+    assert ok2, f"Run2 PCC too low: {pcc2}"
+    assert device.num_program_cache_entries() == 2, (
+        "BUG #5 scenario: expected cache split when Bkv relation changes under share_cache=None "
+        f"(got {device.num_program_cache_entries()})."
+    )
 
     device.disable_and_clear_program_cache()
