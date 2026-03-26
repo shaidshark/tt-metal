@@ -78,6 +78,7 @@ void assign_per_core_runtime_args(
     uint32_t packed_w0,
     uint32_t packed_w1,
     uint32_t packed_w2,
+    uint32_t num_inner,
     uint32_t num_cores,
     uint32_t num_cores_y,
     uint32_t num_rows_per_core_group_1,
@@ -120,6 +121,9 @@ void assign_per_core_runtime_args(
              packed_partials_output_buffer->address(),
              num_rows_per_core,
              num_rows_written});
+
+        auto compute_kernel = core_group_1.contains(core) ? kernels.compute_group_1 : kernels.compute_group_2;
+        SetRuntimeArgs(program, compute_kernel, core, {num_inner});
         num_rows_written += num_rows_per_core;
     }
 }
@@ -255,11 +259,11 @@ PolyNormBackwardFusedPartialsProgramFactory::cached_program_t PolyNormBackwardFu
     kernels.dL_dx_writer =
         create_writer_kernel(program, all_cores, dL_dx_writer_compile_time_args, defines, kDLdxWriterKernelPath);
 
-    std::vector<uint32_t> compute_group_1_args = {num_rows_per_core_group_1, block_size, Wt, args.debug_stage};
+    std::vector<uint32_t> compute_group_1_args = {num_rows_per_core_group_1, block_size};
     kernels.compute_group_1 =
         create_compute_kernel(program, core_group_1, compute_group_1_args, defines, kComputeKernelPath, true);
     if (!core_group_2.ranges().empty()) {
-        std::vector<uint32_t> compute_group_2_args = {num_rows_per_core_group_2, block_size, Wt, args.debug_stage};
+        std::vector<uint32_t> compute_group_2_args = {num_rows_per_core_group_2, block_size};
         kernels.compute_group_2 =
             create_compute_kernel(program, core_group_2, compute_group_2_args, defines, kComputeKernelPath, true);
     }
@@ -282,6 +286,7 @@ PolyNormBackwardFusedPartialsProgramFactory::cached_program_t PolyNormBackwardFu
         packed_w0,
         packed_w1,
         packed_w2,
+        Wt,
         num_cores,
         num_cores_y,
         num_rows_per_core_group_1,

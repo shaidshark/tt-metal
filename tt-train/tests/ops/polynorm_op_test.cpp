@@ -350,3 +350,13 @@ TEST_F(PolyNormOpTest, NIGHTLY_PolyNorm_Compare_TinyLlamaLikeChannelShape) {
     // TinyLlama/Llama1B-like shape: embedding_dim 2048 and max sequence length 2048.
     CompareKernelVsReferenceWithShape({1, 1, 2048, 2048}, 1e-5F);
 }
+
+TEST_F(PolyNormOpTest, NIGHTLY_PolyNorm_Compare_TinyLlamaLikeHiddenShape) {
+    // TinyLlama MLP hidden dim is 5632. Keep sequence short for test runtime.
+    CompareKernelVsReferenceWithShape({1, 1, 32, 5632}, 1e-5F);
+}
+
+TEST_F(PolyNormOpTest, NIGHTLY_PolyNorm_Compare_Llama1bLikeHiddenShape) {
+    // Llama1B MLP hidden dim is 8192. Keep sequence short for test runtime.
+    CompareKernelVsReferenceWithShape({1, 1, 32, 8192}, 1e-5F);
+}

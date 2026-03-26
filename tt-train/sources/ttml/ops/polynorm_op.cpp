@@ -6,12 +6,14 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
+#include <string_view>
 
-#include "autograd/auto_context.hpp"
 #include "autograd/graph_utils.hpp"
 #include "core/compute_kernel_config.hpp"
-#include "metal/operations.hpp"
+#include "metal/ops/polynorm_bw/polynorm_bw.hpp"
+#include "metal/ops/polynorm_fw/polynorm_fw.hpp"
 #include "ttnn/operations/data_movement/concat/concat.hpp"
 #include "ttnn/operations/data_movement/slice/slice.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
@@ -31,6 +33,28 @@ enum class PolyNorm3ForwardVariant : uint8_t {
 };
 // Keep fused as the production default.
 constexpr PolyNorm3ForwardVariant kPolyNorm3ForwardVariant = PolyNorm3ForwardVariant::Fused;
+
+enum class PolyNorm3BackwardVariant : uint8_t {
+    Composite,
+    TwoKernel,
+    FusedPartials,
+};
+
+PolyNorm3BackwardVariant get_polynorm3_backward_variant() {
+    const char* mode = std::getenv("TTML_POLYNORM_BW_MODE");
+    if (mode == nullptr) {
+        return PolyNorm3BackwardVariant::Composite;
+    }
+
+    const std::string_view mode_sv(mode);
+    if (mode_sv == "two_kernel") {
+        return PolyNorm3BackwardVariant::TwoKernel;
+    }
+    if (mode_sv == "fused_partials") {
+        return PolyNorm3BackwardVariant::FusedPartials;
+    }
+    return PolyNorm3BackwardVariant::Composite;
+}
 
 void validate_input_shapes(
     const autograd::TensorPtr& tensor, const autograd::TensorPtr& weight, const autograd::TensorPtr& bias) {
@@ -185,7 +209,29 @@ autograd::TensorPtr polynorm3_impl(
     auto out = autograd::create_tensor(out_value);
 
     autograd::GradFunction grad = [tensor, weight, bias, out, epsilon]() {
+        const auto backward_variant = get_polynorm3_backward_variant();
+        const auto dL_dout = out->get_grad();
         const auto x = tensor->get_value();
+        if (backward_variant != PolyNorm3BackwardVariant::Composite) {
+            const auto weight_value = weight->get_value();
+            const auto weight_host = core::to_vector(weight_value);
+            TT_FATAL(weight_host.size() >= 3U, "polynorm3 weight tensor unexpectedly has fewer than 3 values");
+            const float w0_value = weight_host[0U];
+            const float w1_value = weight_host[1U];
+            const float w2_value = weight_host[2U];
+            std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> backward_outputs;
+            if (backward_variant == PolyNorm3BackwardVariant::FusedPartials) {
+                backward_outputs =
+                    metal::polynorm_bw_full_fused_partials(x, dL_dout, w0_value, w1_value, w2_value, epsilon);
+            } else {
+                backward_outputs = metal::polynorm_bw_full(x, dL_dout, w0_value, w1_value, w2_value, epsilon);
+            }
+            tensor->add_grad(std::get<0>(backward_outputs));
+            weight->add_grad(std::get<1>(backward_outputs));
+            bias->add_grad(std::get<2>(backward_outputs));
+            return;
+        }
+
         const auto x2 = ttnn::square(x);
         const auto x3 = ttnn::multiply(x, x2, std::nullopt, std::nullopt, std::nullopt, none, none, none, false);
 
@@ -193,7 +239,6 @@ autograd::TensorPtr polynorm3_impl(
         const auto [x2_norm, x2_inv_rms] = rms_normalize_last_dim(x2, epsilon);
         const auto [x3_norm, x3_inv_rms] = rms_normalize_last_dim(x3, epsilon);
 
-        const auto dL_dout = out->get_grad();
         const auto [w0, w1, w2] = split_weight_scalars(weight->get_value());
 
         auto dL_dx = ttnn::multiply(x, 0.0F, std::nullopt, std::nullopt, std::nullopt, none, none, none, false);

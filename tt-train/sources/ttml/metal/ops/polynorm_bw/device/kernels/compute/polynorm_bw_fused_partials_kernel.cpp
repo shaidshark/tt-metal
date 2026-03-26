@@ -20,8 +20,9 @@
 
 constexpr uint32_t num_rows_per_core = get_compile_time_arg_val(0);
 constexpr uint32_t block_size = get_compile_time_arg_val(1);
-constexpr uint32_t num_inner = get_compile_time_arg_val(2);
-constexpr uint32_t debug_stage = get_compile_time_arg_val(3);
+inline uint32_t get_num_inner() {
+    return get_arg_val<uint32_t>(0);
+}
 
 // CBs with input data / scalar parameters
 constexpr auto cb_input_pass_1 = tt::CBIndex::c_0;
@@ -131,6 +132,7 @@ void compute_coeff_tile(const uint32_t cb_inv, const uint32_t cb_scale, const ui
 }
 
 void accumulate_sum_x2_and_x6_for_row() {
+    const uint32_t num_inner = get_num_inner();
     constexpr uint32_t reg_x = 0U;
     constexpr uint32_t reg_tmp = 1U;
     constexpr uint32_t reg_sum_x2 = 2U;
@@ -176,6 +178,7 @@ void accumulate_sum_x2_and_x6_for_row() {
 }
 
 void accumulate_sum_x4_for_row() {
+    const uint32_t num_inner = get_num_inner();
     constexpr uint32_t reg_x = 0U;
     constexpr uint32_t reg_x2 = 1U;
     constexpr uint32_t reg_sum_x4 = 2U;
@@ -208,6 +211,7 @@ void accumulate_sum_x4_for_row() {
 }
 
 void accumulate_scale1_for_row() {
+    const uint32_t num_inner = get_num_inner();
     constexpr uint32_t reg_x = 0U;
     constexpr uint32_t reg_dout = 1U;
     constexpr uint32_t reg_sum = 2U;
@@ -245,6 +249,7 @@ void accumulate_scale1_for_row() {
 }
 
 void accumulate_scale2_for_row() {
+    const uint32_t num_inner = get_num_inner();
     constexpr uint32_t reg_x = 0U;
     constexpr uint32_t reg_dout = 1U;
     constexpr uint32_t reg_sum = 2U;
@@ -283,6 +288,7 @@ void accumulate_scale2_for_row() {
 }
 
 void accumulate_scale3_for_row() {
+    const uint32_t num_inner = get_num_inner();
     constexpr uint32_t reg_x = 0U;
     constexpr uint32_t reg_dout = 1U;
     constexpr uint32_t reg_sum = 2U;
@@ -322,6 +328,7 @@ void accumulate_scale3_for_row() {
 }
 
 void accumulate_dw2_for_row() {
+    const uint32_t num_inner = get_num_inner();
     constexpr uint32_t reg_x = 0U;
     constexpr uint32_t reg_dout = 1U;
     constexpr uint32_t reg_inv = 2U;
@@ -379,6 +386,7 @@ void accumulate_dw2_for_row() {
 }
 
 void accumulate_dw1_for_row() {
+    const uint32_t num_inner = get_num_inner();
     constexpr uint32_t reg_x = 0U;
     constexpr uint32_t reg_dout = 1U;
     constexpr uint32_t reg_inv = 2U;
@@ -422,6 +430,7 @@ void accumulate_dw1_for_row() {
 }
 
 void accumulate_dw0_for_row() {
+    const uint32_t num_inner = get_num_inner();
     constexpr uint32_t reg_x = 0U;
     constexpr uint32_t reg_dout = 1U;
     constexpr uint32_t reg_inv = 2U;
@@ -481,6 +490,7 @@ void accumulate_dw0_for_row() {
 }
 
 void accumulate_db_for_row() {
+    const uint32_t num_inner = get_num_inner();
     constexpr uint32_t reg_dout = 0U;
     constexpr uint32_t reg_sum = 1U;
     bool first_tile = true;
@@ -613,6 +623,7 @@ void emit_packed_partials_for_row() {
 }
 
 void emit_output_for_row() {
+    const uint32_t num_inner = get_num_inner();
     constexpr uint32_t reg0 = 0U;
     constexpr uint32_t reg1 = 1U;
     constexpr uint32_t reg_acc = 2U;

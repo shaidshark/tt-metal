@@ -106,7 +106,7 @@ ttsl::hash::hash_t PolyNormBackwardFusedPartialsDeviceOperation::compute_program
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& input = tensor_args.input;
     return tt::tt_metal::operation::hash_operation<PolyNormBackwardFusedPartialsDeviceOperation>(
-        args.epsilon, args.w0, args.w1, args.w2, args.debug_stage, input.dtype(), input.logical_shape());
+        args.epsilon, input.dtype(), input.logical_shape());
 }
 
 }  // namespace ttml::metal::ops::polynorm_bw::device::fused_partials

@@ -18,9 +18,9 @@
 #include "autograd/auto_context.hpp"
 #include "autograd/tensor.hpp"
 #include "core/tt_tensor_utils.hpp"
+#include "models/llama.hpp"
 #include "ops/losses.hpp"
-#include "ops/polynorm_op.hpp"
-#include "utils/memory_utils.hpp"
+#include "optimizers/adamw.hpp"
 
 namespace {
 
@@ -29,29 +29,55 @@ struct SweepConfig {
     uint32_t num_warmup = 2;
     uint32_t num_measure = 5;
     uint32_t sequence_length = 256;
+    // 0 means: use model.num_blocks from selected preset.
+    uint32_t stacked_blocks = 0;
     std::vector<std::string> model_filter;
 };
 
 struct ModelShape {
     std::string name;
+    uint32_t num_blocks;
     uint32_t embedding_dim;
+    uint32_t hidden_dim;
+    uint32_t num_heads;
+    uint32_t num_groups;
+    ttml::models::llama::WeightTyingType weight_tying;
 };
 
 struct RunResult {
     std::vector<double> step_times;
-    double dram_peak_mb = 0.0;
 };
 
-enum class ForwardMode {
-    Composite,
-    Fused,
+class ScopedPolyNormBackwardModeEnv {
+public:
+    explicit ScopedPolyNormBackwardModeEnv(const char* mode) {
+        constexpr const char* kEnvName = "TTML_POLYNORM_BW_MODE";
+        const char* previous = std::getenv(kEnvName);
+        if (previous != nullptr) {
+            previous_value_ = std::string(previous);
+        }
+        setenv(kEnvName, mode, /*overwrite=*/1);
+    }
+
+    ~ScopedPolyNormBackwardModeEnv() {
+        constexpr const char* kEnvName = "TTML_POLYNORM_BW_MODE";
+        if (previous_value_.empty()) {
+            unsetenv(kEnvName);
+        } else {
+            setenv(kEnvName, previous_value_.c_str(), /*overwrite=*/1);
+        }
+    }
+
+private:
+    std::string previous_value_;
 };
 
 const std::vector<ModelShape>& all_models() {
     static const std::vector<ModelShape> models = {
-        {"nanollama3", 384},
-        {"tinyllama", 2048},
-        {"llama1b", 2048},
+        // Match reduced block counts as used in the SwiGLU benchmark.
+        {"nanollama3", 6, 384, 1024, 6, 3, ttml::models::llama::WeightTyingType::Enabled},
+        {"tinyllama", 4, 2048, 5632, 32, 4, ttml::models::llama::WeightTyingType::Disabled},
+        {"llama1b", 4, 2048, 8192, 32, 8, ttml::models::llama::WeightTyingType::Enabled},
     };
     return models;
 }
@@ -60,11 +86,11 @@ double avg(const std::vector<double>& values) {
     return std::accumulate(values.begin(), values.end(), 0.0) / static_cast<double>(values.size());
 }
 
-double pct(double value, double baseline) {
+double pct(double fused, double baseline) {
     if (baseline == 0.0) {
         return 0.0;
     }
-    return (value - baseline) / baseline * 100.0;
+    return (fused - baseline) / baseline * 100.0;
 }
 
 std::vector<uint32_t> parse_u32_csv(const std::string& csv) {
@@ -100,49 +126,72 @@ bool model_is_enabled(const SweepConfig& cfg, const std::string& name) {
     return std::find(cfg.model_filter.begin(), cfg.model_filter.end(), name) != cfg.model_filter.end();
 }
 
-std::vector<float> make_random_values(size_t count, uint32_t seed, float low = -1.0F, float high = 1.0F) {
+std::vector<uint32_t> make_random_tokens(size_t count, uint32_t vocab_size, uint32_t seed) {
     std::mt19937 gen(seed);
-    std::uniform_real_distribution<float> dist(low, high);
-    std::vector<float> values(count);
+    std::uniform_int_distribution<uint32_t> dist(0U, vocab_size - 1U);
+    std::vector<uint32_t> values(count);
     std::generate(values.begin(), values.end(), [&]() { return dist(gen); });
     return values;
 }
 
-RunResult run_single_mode(
-    const ModelShape& shape,
-    const SweepConfig& cfg,
-    uint32_t batch_size,
-    ForwardMode mode,
-    const tt::tt_metal::distributed::MeshShape& mesh) {
-    ttml::autograd::ctx().open_device(mesh);
+RunResult run_single(const ModelShape& shape, const SweepConfig& cfg, uint32_t batch_size, bool use_fused_backward) {
     auto* const device = &ttml::autograd::ctx().get_device();
     device->clear_program_cache();
 
-    const ttnn::Shape x_shape({batch_size, 1, cfg.sequence_length, shape.embedding_dim});
-    const ttnn::Shape w_shape({1, 1, 1, 3});
-    const ttnn::Shape b_shape({1, 1, 1, 1});
-    const size_t x_count = static_cast<size_t>(batch_size) * cfg.sequence_length * shape.embedding_dim;
-    const auto x_host = make_random_values(x_count, 2026U + batch_size + shape.embedding_dim);
-    const auto target_host = make_random_values(x_count, 3039U + batch_size + shape.embedding_dim);
-    const auto w_host = std::vector<float>{0.2F, 0.3F, 0.5F};
-    const auto b_host = std::vector<float>{0.1F};
+    ScopedPolyNormBackwardModeEnv mode_guard(use_fused_backward ? "fused_partials" : "two_kernel");
+
+    const uint32_t num_blocks = (cfg.stacked_blocks == 0U) ? shape.num_blocks : cfg.stacked_blocks;
+    constexpr uint32_t kSyntheticVocabSize = 96U;
+    ttml::models::llama::LlamaConfig model_cfg{
+        .num_heads = shape.num_heads,
+        .num_groups = shape.num_groups,
+        .embedding_dim = shape.embedding_dim,
+        .intermediate_dim = shape.hidden_dim,
+        .dropout_prob = 0.0F,
+        .theta = 10000.0F,
+        .num_blocks = num_blocks,
+        .vocab_size = kSyntheticVocabSize,
+        .max_sequence_length = cfg.sequence_length,
+        .runner_type = ttml::models::llama::RunnerType::Default,
+        .weight_tying = shape.weight_tying,
+    };
+
+    auto optimizer_cfg = ttml::optimizers::AdamWConfig{};
+    optimizer_cfg.lr = 3e-4F;
+    optimizer_cfg.weight_decay = 1e-2F;
+
+    constexpr uint32_t kFeaturesSeedBase = 2026U;
+    constexpr uint32_t kTargetsSeedBase = 3039U;
+    const size_t token_count = static_cast<size_t>(batch_size) * cfg.sequence_length;
+    const auto features_host =
+        make_random_tokens(token_count, model_cfg.vocab_size, kFeaturesSeedBase + batch_size + num_blocks);
+    const auto targets_host =
+        make_random_tokens(token_count, model_cfg.vocab_size, kTargetsSeedBase + batch_size + num_blocks);
+    const ttnn::Shape features_shape({batch_size, 1, 1, cfg.sequence_length});
+    const ttnn::Shape targets_shape({batch_size, cfg.sequence_length});
+
+    auto model = ttml::models::llama::create(model_cfg);
+    auto optimizer = std::make_shared<ttml::optimizers::AdamW>(model->parameters(), optimizer_cfg);
+
+    const auto make_batch = [&]() {
+        auto* const dev = &ttml::autograd::ctx().get_device();
+        const auto features = ttml::autograd::create_tensor(ttml::core::from_vector<uint32_t, ttnn::DataType::UINT32>(
+            features_host, features_shape, dev, ttnn::Layout::ROW_MAJOR));
+        const auto targets = ttml::autograd::create_tensor(ttml::core::from_vector<uint32_t, ttnn::DataType::UINT32>(
+            targets_host, targets_shape, dev, ttnn::Layout::ROW_MAJOR));
+        return std::pair{features, targets};
+    };
 
     const auto run_step = [&]() -> double {
-        auto x =
-            ttml::autograd::create_tensor(ttml::core::from_vector(x_host, x_shape, device), /*requires_grad=*/true);
-        auto w =
-            ttml::autograd::create_tensor(ttml::core::from_vector(w_host, w_shape, device), /*requires_grad=*/true);
-        auto b =
-            ttml::autograd::create_tensor(ttml::core::from_vector(b_host, b_shape, device), /*requires_grad=*/true);
-        auto target = ttml::autograd::create_tensor(
-            ttml::core::from_vector(target_host, x_shape, device), /*requires_grad=*/false);
-
+        auto [features, targets] = make_batch();
+        auto* const dev = &ttml::autograd::ctx().get_device();
         const auto t0 = std::chrono::high_resolution_clock::now();
-        auto out =
-            (mode == ForwardMode::Composite) ? ttml::ops::polynorm3_composite(x, w, b) : ttml::ops::polynorm3(x, w, b);
-        auto loss = ttml::ops::mse_loss(out, target);
+        optimizer->zero_grad();
+        auto logits = (*model)(features, std::nullopt);
+        auto loss = ttml::ops::cross_entropy_loss(logits, targets);
         loss->backward();
-        tt::tt_metal::distributed::Synchronize(device, std::nullopt);
+        optimizer->step();
+        tt::tt_metal::distributed::Synchronize(dev, std::nullopt);
         const auto t1 = std::chrono::high_resolution_clock::now();
         ttml::autograd::ctx().reset_graph();
         return std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -158,19 +207,37 @@ RunResult run_single_mode(
         }
     }
 
-    {
-        auto memory_guard = ttml::utils::MemoryUsageTracker::begin_capture();
-        (void)run_step();
-        ttml::utils::MemoryUsageTracker::snapshot("STEP_CAPTURE");
-        const auto dram_usage = ttml::utils::MemoryUsageTracker::get_dram_usage("STEP_CAPTURE");
-        constexpr double kBytesPerMb = 1024.0 * 1024.0;
-        result.dram_peak_mb = static_cast<double>(dram_usage.peak) / kBytesPerMb;
-    }
-
+    optimizer.reset();
+    model.reset();
     ttml::autograd::ctx().reset_graph();
     tt::tt_metal::distributed::Synchronize(device, std::nullopt);
-    ttml::autograd::ctx().close_device();
+
     return result;
+}
+
+struct RowSummary {
+    uint32_t batch = 0;
+    double baseline_total_ms = 0.0;
+    double fused_total_ms = 0.0;
+    double total_pct = 0.0;
+};
+
+void print_model_table(const ModelShape& model, const std::vector<RowSummary>& rows) {
+    fmt::print("\n");
+    fmt::print(
+        "Model: {} (blocks={}, D={}, H={})\n", model.name, model.num_blocks, model.embedding_dim, model.hidden_dim);
+    fmt::print("+-------+--------------+--------------+-----------+\n");
+    fmt::print("| Batch | Baseline ms  | Fused ms     | Delta %   |\n");
+    fmt::print("+-------+--------------+--------------+-----------+\n");
+    for (const auto& row : rows) {
+        fmt::print(
+            "| {:>5} | {:>12.1f} | {:>12.1f} | {:>+9.2f} |\n",
+            row.batch,
+            row.baseline_total_ms,
+            row.fused_total_ms,
+            row.total_pct);
+    }
+    fmt::print("+-------+--------------+--------------+-----------+\n");
 }
 
 }  // namespace
@@ -178,6 +245,12 @@ RunResult run_single_mode(
 int main() {
     try {
         SweepConfig sweep_cfg{};
+        if (const char* env_blocks = std::getenv("TTML_POLYNORM_BENCH_STACKED_BLOCKS")) {
+            const int parsed = std::atoi(env_blocks);
+            if (parsed > 0) {
+                sweep_cfg.stacked_blocks = static_cast<uint32_t>(parsed);
+            }
+        }
         if (const char* env_warmup = std::getenv("TTML_POLYNORM_BENCH_WARMUP")) {
             sweep_cfg.num_warmup = static_cast<uint32_t>(std::stoul(env_warmup));
         }
@@ -194,34 +267,47 @@ int main() {
             sweep_cfg.model_filter = parse_string_csv(env_models);
         }
         const auto& models = all_models();
-        const tt::tt_metal::distributed::MeshShape mesh(1, 1);
 
-        fmt::print("PolyNorm model-level benchmark (composite vs fused forward)\n");
+        const tt::tt_metal::distributed::MeshShape mesh(1, 1);
+        ttml::autograd::ctx().open_device(mesh);
+
+        fmt::print("PolyNorm model-level benchmark (two-kernel backward vs fused-partials backward)\n");
         fmt::print(
-            "preset models=nanollama3,tinyllama,llama1b batches=4,16,32,64 warmup={} measure={} seq_len={}\n",
+            "preset models=nanollama3,tinyllama,llama1b batches=4,16,32,64 warmup={} measure={} seq_len={} "
+            "stacked_blocks={} runner=Default\n",
             sweep_cfg.num_warmup,
             sweep_cfg.num_measure,
-            sweep_cfg.sequence_length);
-        fmt::print("| Model      | Batch | ΔDRAM FW | ΔStep FW |\n");
-        fmt::print("|------------|-------|---------:|---------:|\n");
+            sweep_cfg.sequence_length,
+            (sweep_cfg.stacked_blocks == 0U) ? std::string("model.num_blocks")
+                                             : std::to_string(sweep_cfg.stacked_blocks));
+        fmt::print(
+            "Runs full training-like step: Llama forward + CE loss + backward + AdamW step.\n"
+            "Switches PolyNorm backward via TTML_POLYNORM_BW_MODE={{two_kernel,fused_partials}}.\n");
 
         for (const auto& model : models) {
             if (!model_is_enabled(sweep_cfg, model.name)) {
                 continue;
             }
-            for (const auto batch_size : sweep_cfg.batch_sizes) {
-                const auto composite = run_single_mode(model, sweep_cfg, batch_size, ForwardMode::Composite, mesh);
-                const auto fused = run_single_mode(model, sweep_cfg, batch_size, ForwardMode::Fused, mesh);
 
-                fmt::print(
-                    "| {:<10} | {:>5} | {:>+8.2f}% | {:>+8.2f}% |\n",
-                    model.name,
-                    batch_size,
-                    pct(fused.dram_peak_mb, composite.dram_peak_mb),
-                    pct(avg(fused.step_times), avg(composite.step_times)));
+            std::vector<RowSummary> rows;
+            rows.reserve(sweep_cfg.batch_sizes.size());
+            for (const auto batch_size : sweep_cfg.batch_sizes) {
+                const auto baseline = run_single(model, sweep_cfg, batch_size, /*use_fused_backward=*/false);
+                const auto fused = run_single(model, sweep_cfg, batch_size, /*use_fused_backward=*/true);
+
+                const double b_total = avg(baseline.step_times);
+                const double f_total = avg(fused.step_times);
+                rows.push_back(RowSummary{
+                    .batch = batch_size,
+                    .baseline_total_ms = b_total,
+                    .fused_total_ms = f_total,
+                    .total_pct = pct(f_total, b_total),
+                });
             }
+            print_model_table(model, rows);
         }
 
+        ttml::autograd::ctx().close_device();
         return 0;
     } catch (const std::exception& e) {
         fmt::print(stderr, "polynorm_fusion_benchmark failed: {}\n", e.what());
