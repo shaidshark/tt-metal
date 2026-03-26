@@ -419,12 +419,9 @@ ttsl::hash::hash_t SdpaDecodeDeviceOperation::compute_program_hash(
         tensor_args.q,
         tensor_args.k,
         tensor_args.v,
-        // Hash on page_table_tensor to properly size page table CB
         tensor_args.page_table_tensor,
         tensor_args.attention_sink,
-        // Full mask tensor (dtype, layout, memory) — drives CB3 / accessors
         tensor_args.attn_mask,
-        // Full cur_pos tensor — sharding / page size drive CB8 and reader compile-time args
         tensor_args.cur_pos_tensor);
 }
 
