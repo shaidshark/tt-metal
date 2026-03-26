@@ -412,6 +412,7 @@ ttsl::hash::hash_t SdpaDecodeDeviceOperation::compute_program_hash(
         operation_attributes.paged_attention,
         operation_attributes.is_causal,
         operation_attributes.share_cache,
+        operation_attributes.cur_pos,
         operation_attributes.use_mla,
         operation_attributes.head_dim_v,
         operation_attributes.sliding_window_size,
