@@ -461,3 +461,339 @@ def test_dram_matmul_bspm_via_blitz(device):
     passing, pcc = comp_pcc(torch_expected, output_torch, 0.90)
     logger.info(f"BlitzDecodeWeights BSPM matmul PCC: {pcc}")
     assert passing, f"BlitzDecodeWeights BSPM matmul PCC too low: {pcc}"
+
+
+def test_dram_matmul_bspm_down_proj(device):
+    """[1, 2048] x [2048, 7168] via BlitzDecodeWeights — down-proj shape (proj_idx=2).
+
+    The down projection has transposed K/N relative to gate/up (K_down=2048, N_down=7168).
+    This test verifies BSPM assignment lookup for proj_idx=2 and the DRAM matmul at
+    this shape. Requires BSPM_DIR env var.
+    """
+    import os
+    from pathlib import Path
+
+    import pytest
+
+    bspm_dir = os.environ.get("BSPM_DIR")
+    if not bspm_dir:
+        pytest.skip("BSPM_DIR not set")
+
+    bspm_path = Path(bspm_dir) / "deepseek-r1-0528" / "layer_4" / "precision_eval" / "precision_map_B_3.5.bspm"
+    if not bspm_path.exists():
+        pytest.skip(f"BSPM file not found: {bspm_path}")
+
+    from models.demos.deepseek_v3_b1.blitz_decode_weights import BlitzDecodeWeights
+
+    M = 1
+    K_gate, N_gate = 7168, 2048
+    K_down, N_down = 2048, 7168
+    tile_w = 32
+    layer_idx = 4
+
+    torch.manual_seed(0)
+    gate_w = torch.randn(1, K_gate, N_gate).float()
+    up_w = torch.randn(1, K_gate, N_gate).float()
+    down_w = torch.randn(1, K_down, N_down).float()
+
+    bdw = BlitzDecodeWeights(device, bspm_dir=Path(bspm_dir))
+    _, _, down_list = bdw.get_tt_moe_routed_expert_weights(
+        gate_w, up_w, down_w, layer_idx=layer_idx, move_to_device=True
+    )
+
+    ct = down_list[0]
+    assert isinstance(ct, CompressedTensor), f"Expected CompressedTensor for down_proj, got {type(ct)}"
+    logger.info(f"Down-proj BSPM tile counts: {ct.tile_counts}")
+    assert ct.tile_counts.get("bfp4", 0) > 0, "Expected bfp4 tiles from BSPM"
+    assert ct.tile_counts.get("bfp2", 0) + ct.tile_counts.get("bfp0", 0) > 0, "Expected bfp2/bfp0 at 3.5 b/e"
+
+    primary_cores_list = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
+    num_banks = len(primary_cores_list)
+    num_cores = len(primary_cores_list)
+    n_padded = pad_to_dram_banks(N_down, tile_w, tile_w * num_banks)
+    per_core_N = n_padded // num_banks
+
+    compute_core_grid = ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(c.x, c.y), ttnn.CoreCoord(c.x, c.y)) for c in primary_cores_list]
+    )
+
+    torch_a = torch.randn((M, K_down), dtype=torch.bfloat16)
+    torch_expected = (torch_a.float() @ down_w[0].float()).bfloat16()
+
+    a_shard_spec = ttnn.ShardSpec(compute_core_grid, [M, K_down], ttnn.ShardOrientation.ROW_MAJOR)
+    ttnn_a = ttnn.from_torch(
+        torch_a.repeat(num_cores, 1),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, a_shard_spec),
+        tile=ttnn.Tile([M, tile_w]),
+    )
+    out_shard_spec = ttnn.ShardSpec(compute_core_grid, [M, per_core_N], ttnn.ShardOrientation.ROW_MAJOR)
+    ttnn_output = ttnn.from_torch(
+        torch.zeros((M, n_padded), dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, out_shard_spec),
+        tile=ttnn.Tile([M, tile_w]),
+    )
+
+    Kt = K_down // tile_w
+    subblock_k = Kt // 4 if Kt > 8 else Kt
+    if subblock_k % 2 != 0:
+        subblock_k = max(2, subblock_k - 1)
+
+    ttnn_result = DRAMStreamingMatmulCompressed.op(ttnn_a, ct, ttnn_output, subblock_k=subblock_k)
+    output_torch = ttnn.to_torch(ttnn_result)[..., :N_down]
+    torch_expected = torch_expected[..., :N_down]
+
+    passing, pcc = comp_pcc(torch_expected, output_torch, 0.90)
+    logger.info(f"Down-proj BSPM matmul PCC: {pcc}")
+    assert passing, f"Down-proj BSPM matmul PCC too low: {pcc}"
+
+
+def test_dram_matmul_bspm_fallback(device):
+    """BlitzDecodeWeights(bspm_dir=...) falls back to uniform bfloat4_b when BSPM absent.
+
+    Uses layer_idx=0 which has no BSPM file in the results directory (layer 0 is a
+    dense layer, only MoE layers 3+ have BSPM). Verifies the returned tensor is a
+    plain ttnn.Tensor (not CompressedTensor) and that it can be used as-is for compute.
+
+    Requires BSPM_DIR env var pointing to a real BitSculpt results root.
+    """
+    import os
+    from pathlib import Path
+
+    import pytest
+
+    bspm_dir = os.environ.get("BSPM_DIR")
+    if not bspm_dir:
+        pytest.skip("BSPM_DIR not set")
+
+    from models.demos.deepseek_v3_b1.blitz_decode_weights import BlitzDecodeWeights
+
+    M, K, N = 1, 7168, 2048
+    layer_idx = 0  # Dense layer — no BSPM file exists
+
+    torch.manual_seed(0)
+    gate_w = torch.randn(1, K, N).float()
+    up_w = torch.randn(1, K, N).float()
+    down_w = torch.randn(1, 2048, 7168).float()
+
+    bdw = BlitzDecodeWeights(device, bspm_dir=Path(bspm_dir))
+    gate_list, _, _ = bdw.get_tt_moe_routed_expert_weights(
+        gate_w, up_w, down_w, layer_idx=layer_idx, move_to_device=True
+    )
+
+    t = gate_list[0]
+    assert not isinstance(t, CompressedTensor), (
+        f"Expected plain ttnn.Tensor fallback for layer {layer_idx}, got CompressedTensor. "
+        "Check that no BSPM file exists for layer 0 in the BSPM_DIR."
+    )
+    assert isinstance(t, ttnn.Tensor), f"Expected ttnn.Tensor, got {type(t)}"
+    assert t.dtype == ttnn.bfloat4_b, f"Fallback tensor should be bfloat4_b, got {t.dtype}"
+    logger.info(f"Fallback gate tensor: dtype={t.dtype}, shape={t.shape}")
+
+
+def test_dram_matmul_bspm_multi_expert(device):
+    """3 experts via BlitzDecodeWeights — validates DRAM contiguity for kernel indexing.
+
+    DRAMStreamingMatmulCompressed indexes experts as base_addr + expert_idx * stride_bytes.
+    All experts of the same projection must be allocated contiguously in DRAM with a
+    constant stride. This test allocates 3 BSPM-compressed experts and checks:
+      1. All experts are CompressedTensors with the expected mixed-precision tile distribution.
+      2. Expert data tensors are allocated at monotonically increasing addresses.
+      3. The stride between consecutive expert data buffers is constant (required by kernel).
+
+    A non-constant stride indicates different BSPM-compressed expert sizes, which would
+    break the kernel's fixed-stride expert indexing.
+
+    Requires BSPM_DIR env var.
+    """
+    import os
+    from pathlib import Path
+
+    import pytest
+
+    bspm_dir = os.environ.get("BSPM_DIR")
+    if not bspm_dir:
+        pytest.skip("BSPM_DIR not set")
+
+    bspm_path = Path(bspm_dir) / "deepseek-r1-0528" / "layer_4" / "precision_eval" / "precision_map_B_3.5.bspm"
+    if not bspm_path.exists():
+        pytest.skip(f"BSPM file not found: {bspm_path}")
+
+    from models.demos.deepseek_v3_b1.blitz_decode_weights import BlitzDecodeWeights
+
+    num_experts = 3
+    K_gate, N_gate = 7168, 2048
+    K_down, N_down = 2048, 7168
+    layer_idx = 4
+
+    torch.manual_seed(0)
+    gate_w = torch.randn(num_experts, K_gate, N_gate).float()
+    up_w = torch.randn(num_experts, K_gate, N_gate).float()
+    down_w = torch.randn(num_experts, K_down, N_down).float()
+
+    bdw = BlitzDecodeWeights(device, bspm_dir=Path(bspm_dir))
+    gate_list, up_list, down_list = bdw.get_tt_moe_routed_expert_weights(
+        gate_w, up_w, down_w, layer_idx=layer_idx, move_to_device=True
+    )
+
+    assert len(gate_list) == num_experts
+    assert len(up_list) == num_experts
+    assert len(down_list) == num_experts
+
+    # All gate experts should be CompressedTensors with BSPM tile distributions
+    for i, ct in enumerate(gate_list):
+        assert isinstance(ct, CompressedTensor), f"gate_list[{i}] expected CompressedTensor, got {type(ct)}"
+        counts = ct.tile_counts
+        assert counts.get("bfp4", 0) > 0, f"gate_list[{i}]: no bfp4 tiles"
+        low_p = counts.get("bfp2", 0) + counts.get("bfp0", 0)
+        assert low_p > 0, f"gate_list[{i}]: no bfp2/bfp0 tiles at 3.5 b/e"
+        logger.info(f"gate_list[{i}] tile counts: {counts}")
+
+    # Check DRAM contiguity: addresses must increase by a constant stride
+    gate_addrs = [gate_list[i].get_data_l1_address() for i in range(num_experts)]
+    strides = [gate_addrs[i + 1] - gate_addrs[i] for i in range(num_experts - 1)]
+    logger.info(f"Gate expert DRAM addresses: {gate_addrs}")
+    logger.info(f"Gate expert DRAM strides: {strides}")
+
+    assert strides[0] > 0, "Expert addresses not increasing — experts may overlap"
+    for i, s in enumerate(strides):
+        assert s == strides[0], (
+            f"Non-constant DRAM stride between BSPM experts: strides={strides}. "
+            "DRAMStreamingMatmul indexes experts as base_addr + i * stride — "
+            "variable-size CompressedTensors break this assumption."
+        )
+    logger.info(f"Gate expert DRAM stride: {strides[0]} bytes — contiguity OK")
+
+
+def test_dram_matmul_bspm_cache_roundtrip(device, tmp_path):
+    """BSPM CompressedTensor → save → load → matmul round-trip.
+
+    Exercises the production weight caching path:
+      BlitzDecodeWeights.get_tt_moe_routed_expert_weights()
+        → save_routed_expert_weights()   (writes .tensorbin + _assignment.npy)
+        → load_moe_routed_experts()      (reconstructs CompressedTensor via from_packed_data())
+        → DRAMStreamingMatmulCompressed  (run matmul on loaded tensor)
+
+    Verifies that save/load is lossless: PCC between matmul on original vs cached weights
+    must be ≥ 0.999 (same quantized data, no re-quantization on load).
+
+    Requires BSPM_DIR env var.
+    """
+    import os
+    from pathlib import Path
+
+    import pytest
+
+    bspm_dir = os.environ.get("BSPM_DIR")
+    if not bspm_dir:
+        pytest.skip("BSPM_DIR not set")
+
+    bspm_path = Path(bspm_dir) / "deepseek-r1-0528" / "layer_4" / "precision_eval" / "precision_map_B_3.5.bspm"
+    if not bspm_path.exists():
+        pytest.skip(f"BSPM file not found: {bspm_path}")
+
+    from models.demos.deepseek_v3_b1.blitz_decode_weights import BlitzDecodeWeights
+    from models.demos.deepseek_v3_b1.prepare_weights import (
+        MoERoutedExpertWeights,
+        load_moe_routed_experts,
+        save_routed_expert_weights,
+    )
+
+    M, K, N = 1, 7168, 2048
+    tile_w = 32
+    layer_idx = 4
+
+    torch.manual_seed(0)
+    gate_w = torch.randn(1, K, N).float()
+    up_w = torch.randn(1, K, N).float()
+    down_w = torch.randn(1, 2048, 7168).float()
+
+    # Create BSPM-compressed expert weights
+    bdw = BlitzDecodeWeights(device, bspm_dir=Path(bspm_dir))
+    gate_list, up_list, down_list = bdw.get_tt_moe_routed_expert_weights(
+        gate_w, up_w, down_w, layer_idx=layer_idx, move_to_device=True
+    )
+
+    ct_orig = gate_list[0]
+    assert isinstance(ct_orig, CompressedTensor), f"Expected CompressedTensor, got {type(ct_orig)}"
+
+    # Save to tmp_path
+    routed = MoERoutedExpertWeights(
+        routed_gate_proj=gate_list,
+        routed_up_proj=up_list,
+        routed_down_proj=down_list,
+    )
+    save_routed_expert_weights(routed, tmp_path, layer_idx=layer_idx, is_moe=True)
+
+    # Verify assignment file was written alongside tensorbin
+    assignment_path = tmp_path / f"layer_{layer_idx:03d}" / "experts" / "e_000" / "gate_proj_assignment.npy"
+    assert assignment_path.exists(), f"Assignment .npy not saved: {assignment_path}"
+
+    # Load back — should reconstruct CompressedTensor via from_packed_data()
+    loaded = load_moe_routed_experts(tmp_path, device, layer_idx=layer_idx, num_experts=1)
+    ct_loaded = loaded.routed_gate_proj[0]
+    assert isinstance(ct_loaded, CompressedTensor), (
+        f"Loaded tensor should be CompressedTensor, got {type(ct_loaded)}. "
+        "Check that _load_expert_proj() detects _assignment.npy and calls from_packed_data()."
+    )
+
+    # Tile counts must be identical (same assignment)
+    assert (
+        ct_orig.tile_counts == ct_loaded.tile_counts
+    ), f"Tile counts changed after round-trip: orig={ct_orig.tile_counts}, loaded={ct_loaded.tile_counts}"
+    logger.info(f"Round-trip tile counts: {ct_loaded.tile_counts}")
+
+    # Run matmul on both and compare outputs — should be identical (no re-quantization)
+    primary_cores_list = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
+    num_banks = len(primary_cores_list)
+    num_cores = len(primary_cores_list)
+    n_padded = pad_to_dram_banks(N, tile_w, tile_w * num_banks)
+    per_core_N = n_padded // num_banks
+
+    compute_core_grid = ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(c.x, c.y), ttnn.CoreCoord(c.x, c.y)) for c in primary_cores_list]
+    )
+
+    torch_a = torch.randn((M, K), dtype=torch.bfloat16)
+
+    a_shard_spec = ttnn.ShardSpec(compute_core_grid, [M, K], ttnn.ShardOrientation.ROW_MAJOR)
+    a_mem = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, a_shard_spec)
+    out_shard_spec = ttnn.ShardSpec(compute_core_grid, [M, per_core_N], ttnn.ShardOrientation.ROW_MAJOR)
+    out_mem = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, out_shard_spec)
+
+    def _run_matmul(ct):
+        ttnn_a = ttnn.from_torch(
+            torch_a.repeat(num_cores, 1),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=a_mem,
+            tile=ttnn.Tile([M, tile_w]),
+        )
+        ttnn_output = ttnn.from_torch(
+            torch.zeros((M, n_padded), dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=out_mem,
+            tile=ttnn.Tile([M, tile_w]),
+        )
+        Kt = K // tile_w
+        subblock_k = Kt // 4 if Kt > 8 else Kt
+        if subblock_k % 2 != 0:
+            subblock_k = max(2, subblock_k - 1)
+        result = DRAMStreamingMatmulCompressed.op(ttnn_a, ct, ttnn_output, subblock_k=subblock_k)
+        return ttnn.to_torch(result)[..., :N]
+
+    out_orig = _run_matmul(ct_orig)
+    out_loaded = _run_matmul(ct_loaded)
+
+    # Same packed bytes → same output (PCC should be 1.0, allow tiny float rounding)
+    passing, pcc = comp_pcc(out_orig, out_loaded, 0.999)
+    logger.info(f"Cache round-trip PCC (orig vs loaded): {pcc}")
+    assert passing, f"Cache round-trip PCC too low ({pcc}) — save/load may have re-quantized the data"
