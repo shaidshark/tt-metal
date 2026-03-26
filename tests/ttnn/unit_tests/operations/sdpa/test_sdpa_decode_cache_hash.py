@@ -256,42 +256,8 @@ def _run_decode_causal_with_cur_pos_variant(
     return comp_pcc(ref, tt_back, 0.97)
 
 
-# @pytest.mark.timeout(600)
-# def test_cur_pos_dram_then_sharded_smaller(device):
-#     device.disable_and_clear_program_cache()
-#     device.enable_program_cache()
-
-#     kw = dict(b=2, nh=4, nkv=1, s=64, d=64, grid_size=(4, 2))
-
-#     try:
-#         _run_decode_causal_with_cur_pos_variant(device, cur_pos_dram=True, torch_state=203, verify_outputs=False, **kw)
-#     except RuntimeError as e:
-#         pytest.fail(f"DRAM cur_pos_tensor path failed (setup issue): {e}")
-
-#     assert (
-#         device.num_program_cache_entries() == 1
-#     ), f"Expected 1 cache entry after DRAM cur_pos decode, got {device.num_program_cache_entries()}"
-
-#     try:
-#         _run_decode_causal_with_cur_pos_variant(device, cur_pos_dram=False, torch_state=203, verify_outputs=False, **kw)
-#     except RuntimeError as e:
-#         pytest.skip(f"Sharded cur_pos_tensor not supported in this build/config: {e}")
-
-#     assert device.num_program_cache_entries() == 2, (
-#         f"Expected 2 cache entries after sharded cur_pos (distinct layout vs DRAM path), "
-#         f"got {device.num_program_cache_entries()} — see transformer_sdpa_decode_audit.md BUG #3."
-#     )
-
-#     device.disable_and_clear_program_cache()
-
-
 @pytest.mark.timeout(600)
-def test_cur_pos_dram_then_sharded_program_cache_bug4_proxy(device):
-    """
-    BUG #4 proxy on the cur_pos accessor path:
-    keep decode math fixed, but place ``cur_pos_tensor`` on DRAM then L1 height-sharded.
-    Reader TensorAccessorArgs(pos buffer) differ, so program cache must miss on second run.
-    """
+def test_cur_pos_dram_then_sharded_program_cache(device):
     device.disable_and_clear_program_cache()
     device.enable_program_cache()
 
@@ -318,18 +284,14 @@ def test_cur_pos_dram_then_sharded_program_cache_bug4_proxy(device):
 
     assert ok_shard, f"Sharded cur_pos PCC too low (possible wrong cached program): {pcc_shard}"
     assert device.num_program_cache_entries() == 2, (
-        "BUG #4 (cur_pos accessor proxy): expected 2 cache entries after DRAM->L1-sharded cur_pos change, "
-        f"got {device.num_program_cache_entries()}."
+        "Expected 2 cache entries after DRAM->L1-sharded cur_pos change, " f"got {device.num_program_cache_entries()}."
     )
 
     device.disable_and_clear_program_cache()
 
 
+# BUG #4 proxy: accessor/buffer-path change via attn_mask DRAM -> L1 (same dtype/data)
 def test_attn_mask_dram_then_l1_same_dtype_program_cache(device):
-    """
-    Non-causal SDPA decode: identical stack except ``attn_mask`` lives in DRAM then in L1 (BF16 TILE).
-    Reader ``TensorAccessorArgs(mask buffer)`` differ; cache must miss on the second call.
-    """
     device.enable_program_cache()
     device.clear_program_cache()
 
@@ -445,8 +407,8 @@ def test_attn_mask_dram_then_l1_same_dtype_program_cache(device):
 
     data_l1 = ttnn.to_torch(out_l1)[:, :, :nh, :]
     assert device.num_program_cache_entries() == 2, (
-        f"BUG #4 regression: expected 2 cache entries (DRAM vs L1 mask buffer; accessor args differ), "
-        f"got {device.num_program_cache_entries()}. See transformer_sdpa_decode_audit.md BUG #4."
+        f"Expected 2 cache entries (DRAM vs L1 mask buffer; accessor args differ), "
+        f"got {device.num_program_cache_entries()}."
     )
 
     min_pcc = 0.97
@@ -458,7 +420,6 @@ def test_attn_mask_dram_then_l1_same_dtype_program_cache(device):
 
 
 def _run_decode_non_causal_with_bkv_variant(device, *, b: int, nh: int, nkv: int, s: int, d: int):
-    """Non-causal decode used by BUG #5 scenario tests."""
     grid_size = (8, 4)
     grid = device.compute_with_storage_grid_size()
     if grid_size[0] > grid.x or grid_size[1] > grid.y:
@@ -528,11 +489,6 @@ def _run_decode_non_causal_with_bkv_variant(device, *, b: int, nh: int, nkv: int
 
 
 def test_share_cache_nullopt_bkv_relation_change(device):
-    """
-    BUG #5 scenario:
-    keep share_cache unset (nullopt) in both runs, but change Q/KV batch relationship:
-    run1 B=8,Bkv=8 then run2 B=8,Bkv=1. Program cache must not incorrectly reuse.
-    """
     device.disable_and_clear_program_cache()
     device.enable_program_cache()
 
@@ -548,7 +504,7 @@ def test_share_cache_nullopt_bkv_relation_change(device):
     ok2, pcc2 = _run_decode_non_causal_with_bkv_variant(device, b=8, nh=8, nkv=1, s=256, d=64)
     assert ok2, f"Run2 PCC too low: {pcc2}"
     assert device.num_program_cache_entries() == 2, (
-        "BUG #5 scenario: expected cache split when Bkv relation changes under share_cache=None "
+        "Expected cache split when Bkv relation changes under share_cache=None "
         f"(got {device.num_program_cache_entries()})."
     )
 
