@@ -7,9 +7,12 @@
 using namespace tt::tt_metal;
 namespace ttnn::prim {
 
-void RingSDPAFusedOpSignaler::init_all_gather(uint32_t ring_size, uint32_t ring_index) {
+void RingSDPAFusedOpSignaler::init_all_gather(
+    uint32_t ring_size, uint32_t ring_index, uint32_t forward_writes_expected, uint32_t backward_writes_expected) {
     this->ring_size = ring_size;
     this->ring_index = ring_index;
+    this->forward_writes_expected = forward_writes_expected;
+    this->backward_writes_expected = backward_writes_expected;
 
     this->initialized_all_gather = true;
 }
@@ -56,13 +59,15 @@ void RingSDPAFusedOpSignaler::init_fused_op(
     this->initialized_fused_op = true;
 }
 
-void RingSDPAFusedOpSignaler::push_ring_sdpa_fused_op_rt_args(std::vector<uint32_t>& out_rt_args, uint32_t direction) {
+void RingSDPAFusedOpSignaler::push_ring_sdpa_fused_op_rt_args(std::vector<uint32_t>& out_rt_args) {
     TT_ASSERT(
         this->initialized_all_gather && this->initialized_fused_op, "RingSDPAFusedOpSignaler not initialized fully.");
 
     out_rt_args.push_back(static_cast<uint32_t>(this->ring_size));
     out_rt_args.push_back(static_cast<uint32_t>(this->ring_index));
-    out_rt_args.push_back(static_cast<uint32_t>(direction));
-    out_rt_args.push_back(static_cast<uint32_t>(this->fused_op_receiver_signal_semaphores[direction]));
+    out_rt_args.push_back(static_cast<uint32_t>(this->forward_writes_expected));
+    out_rt_args.push_back(static_cast<uint32_t>(this->backward_writes_expected));
+    out_rt_args.push_back(static_cast<uint32_t>(this->fused_op_receiver_signal_semaphores[0]));
+    out_rt_args.push_back(static_cast<uint32_t>(this->fused_op_receiver_signal_semaphores[1]));
 }
 }  // namespace ttnn::prim
