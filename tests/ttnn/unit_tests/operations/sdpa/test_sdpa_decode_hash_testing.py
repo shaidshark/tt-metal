@@ -4,8 +4,9 @@
 #
 # BUG #1: test_share_cache_false_then_true_program_cache_distinct
 # BUG #2: test_cur_pos_list_values_change_program_cache_distinct
-# BUG #3: test_attn_mask_dtype_bf16_then_bfp8_program_cache_distinct (minimal mask-only cache split)
-# BUG #3: test_attn_mask_smaller_then_larger_seq_program_cache_distinct (short vs long seq + dtype probe)
+# BUG #3: test_mask_dtype_bf16_then_bfp8 (mask-only cache key; same Q/K/V, mask dtype BF16 vs BFP8)
+# BUG #3: test_attn_mask_smaller_then_larger_seq_program_cache_distinct (varying KV/mask sequence length)
+# BUG #4: test_mla_head_dim_v_change_program_cache_distinct (MLA V / head_dim_v in program-cache key)
 
 import pytest
 import torch
@@ -398,5 +399,107 @@ def test_attn_mask_smaller_then_larger_seq_program_cache_distinct(device):
     )
     ok, pcc = comp_pcc(ref_long, tt_long, 0.97)
     assert ok, f"Long-seq decode PCC too low ({pcc}); possible wrong cached program."
+
+    device.disable_and_clear_program_cache()
+
+
+@pytest.mark.timeout(600)
+def test_mla_head_dim_v_change_program_cache_distinct(device):
+    """MLA decode: shared Q/K, V/head_dim_v changes → program cache must split (audit Bug #4).
+
+    Multi-latent attention uses a separate V latent width (head_dim_v) vs Q/K hidden size. Kernels size
+    V circular buffers from V geometry and head_dim_v; hashing only a coarse flag or missing V would let
+    a second launch reuse the wrong compiled program.
+    """
+    device.enable_program_cache()
+    device.clear_program_cache()
+
+    b, nh, nkv, s = 2, 8, 1, 512
+    d_qk = 128
+    head_dim_v_a, head_dim_v_b = 32, 64
+    torch.manual_seed(402)
+
+    grid = device.compute_with_storage_grid_size()
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    q_dtype = ttnn.bfloat16
+    kv_dtype = ttnn.bfloat8_b
+
+    cur_pos = [min(200, s - 1), min(250, s - 1)]
+    k_chunk_size = get_chunk_size(max(cur_pos) + 1, s)
+    assert k_chunk_size % 32 == 0 and s % k_chunk_size == 0, f"adjust s/k_chunk_size (got k_chunk_size={k_chunk_size})"
+
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=(grid.x, grid.y),
+        q_chunk_size=0,
+        k_chunk_size=k_chunk_size,
+        exp_approx_mode=False,
+        max_cores_per_head_batch=4,
+    )
+    compute_kernel_config = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=False,
+        packer_l1_acc=False,
+    )
+    scale = d_qk**-0.5
+
+    q = fa_rand(b, nh, 1, d_qk)
+    k = fa_rand(b, nkv, s, d_qk)
+    v_a = fa_rand(b, nkv, s, head_dim_v_a)
+    v_b = fa_rand(b, nkv, s, head_dim_v_b)
+
+    tt_q = ttnn.as_tensor(
+        q.permute(2, 0, 1, 3),
+        device=device,
+        dtype=q_dtype,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=dram,
+    )
+    tt_k = ttnn.as_tensor(k, device=device, dtype=kv_dtype, layout=ttnn.TILE_LAYOUT, memory_config=dram)
+    tt_v_a = ttnn.as_tensor(v_a, device=device, dtype=kv_dtype, layout=ttnn.TILE_LAYOUT, memory_config=dram)
+    tt_v_b = ttnn.as_tensor(v_b, device=device, dtype=kv_dtype, layout=ttnn.TILE_LAYOUT, memory_config=dram)
+
+    try:
+        ttnn.transformer.flash_multi_latent_attention_decode(
+            tt_q,
+            tt_k,
+            tt_v_a,
+            head_dim_v_a,
+            is_causal=True,
+            cur_pos=cur_pos,
+            scale=scale,
+            program_config=program_config,
+            compute_kernel_config=compute_kernel_config,
+            memory_config=dram,
+        )
+    except (RuntimeError, TypeError) as e:
+        pytest.skip(f"MLA decode baseline not supported in this environment: {e}")
+
+    assert device.num_program_cache_entries() == 1, (
+        f"Expected 1 cache entry after first MLA decode (head_dim_v={head_dim_v_a}), "
+        f"got {device.num_program_cache_entries()}"
+    )
+
+    try:
+        ttnn.transformer.flash_multi_latent_attention_decode(
+            tt_q,
+            tt_k,
+            tt_v_b,
+            head_dim_v_b,
+            is_causal=True,
+            cur_pos=cur_pos,
+            scale=scale,
+            program_config=program_config,
+            compute_kernel_config=compute_kernel_config,
+            memory_config=dram,
+        )
+    except RuntimeError as e:
+        pytest.fail(f"Second MLA decode (head_dim_v={head_dim_v_b}) failed: {e}")
+
+    assert device.num_program_cache_entries() == 2, (
+        "BUG #4: MLA decode must not reuse cached program when head_dim_v / V width changes "
+        f"(shared Q/K). Got {device.num_program_cache_entries()} entries; "
+        "compute_program_hash may omit tensor_args.v, head_dim_v, or use_mla."
+    )
 
     device.disable_and_clear_program_cache()
