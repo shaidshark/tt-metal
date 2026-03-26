@@ -11,6 +11,8 @@
 #include "ttnn/operation.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 
+#include <tt_stl/reflection.hpp>
+
 using namespace tt::tt_metal;
 
 namespace ttnn::prim {
@@ -403,6 +405,13 @@ Tensor SdpaDecodeDeviceOperation::create_output_tensors(
 
 ttsl::hash::hash_t SdpaDecodeDeviceOperation::compute_program_hash(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    // Bug #5 / audit: cur_pos_tensor must split the program cache on logical rank/shape (e.g. [B] vs [B,1]) even when
+    // the full Tensor hash path does not distinguish them. Same idea as explicit logical_shape in the hash.
+    const ttsl::hash::hash_t cur_pos_tensor_logical_shape_key =
+        tensor_args.cur_pos_tensor.has_value()
+            ? ttsl::hash::hash_objects_with_default_seed(tensor_args.cur_pos_tensor->logical_shape())
+            : ttsl::hash::hash_t{0};
+
     return operation::hash_operation<SdpaDecodeDeviceOperation>(
         operation_attributes.scale,
         operation_attributes.output_mem_config,
@@ -422,7 +431,8 @@ ttsl::hash::hash_t SdpaDecodeDeviceOperation::compute_program_hash(
         tensor_args.page_table_tensor,
         tensor_args.attention_sink,
         tensor_args.attn_mask,
-        tensor_args.cur_pos_tensor);
+        tensor_args.cur_pos_tensor,
+        cur_pos_tensor_logical_shape_key);
 }
 
 Tensor sdpa_decode(

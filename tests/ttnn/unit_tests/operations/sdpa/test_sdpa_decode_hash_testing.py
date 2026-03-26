@@ -7,6 +7,7 @@
 # BUG #3: test_mask_dtype_bf16_then_bfp8 (mask-only cache key; same Q/K/V, mask dtype BF16 vs BFP8)
 # BUG #3: test_attn_mask_smaller_then_larger_seq_program_cache_distinct (varying KV/mask sequence length)
 # BUG #4: test_mla_head_dim_v_change_program_cache_distinct (MLA V / head_dim_v in program-cache key)
+# BUG #5: test_cur_pos_dram_then_sharded in test_sdpa_decode_cache_hash.py (buffer); test_cur_pos_tensor_rank1_then_rank2_same_dram_same_qkv here (shape [B] vs [B,1])
 
 import pytest
 import torch
@@ -18,6 +19,7 @@ from tests.ttnn.unit_tests.operations.sdpa.sdpa_test_utils import (
     get_chunk_size,
     nearest_n,
     nearest_pow_2,
+    num_to_corerange,
 )
 
 
@@ -500,6 +502,121 @@ def test_mla_head_dim_v_change_program_cache_distinct(device):
         "BUG #4: MLA decode must not reuse cached program when head_dim_v / V width changes "
         f"(shared Q/K). Got {device.num_program_cache_entries()} entries; "
         "compute_program_hash may omit tensor_args.v, head_dim_v, or use_mla."
+    )
+
+    device.disable_and_clear_program_cache()
+
+
+@pytest.mark.timeout(300)
+def test_cur_pos_tensor_rank1_then_rank2_same_dram_same_qkv_program_cache(device):
+    """Bug #5 (shape / audit style): same Q/K/V, DRAM-only; only cur_pos_tensor *logical* rank changes.
+
+    Matches the spirit of hashing cur_pos_tensor logical_shape: [B] INT32 vs [B,1] INT32 on DRAM keeps the same
+    buffer type as the 1D baseline but is a different tensor spec. Unlike varying batch (which changes Q/K/V),
+    B is fixed here. Complements test_sdpa_decode_cache_hash::test_cur_pos_dram_then_sharded (buffer placement).
+    """
+    device.enable_program_cache()
+    device.clear_program_cache()
+
+    b, nh, nkv, s, d = 2, 4, 1, 64, 64
+    grid_size = (4, 2)
+    compute_grid_size = device.compute_with_storage_grid_size()
+    if grid_size[0] > compute_grid_size.x or grid_size[1] > compute_grid_size.y:
+        pytest.skip(f"Need grid {grid_size}, device has {compute_grid_size}")
+
+    torch.manual_seed(204)
+    padded_num_heads = nearest_pow_2(nearest_n(nh, n=32))
+    dram = ttnn.DRAM_MEMORY_CONFIG
+
+    shard_grid = ttnn.CoreRangeSet({num_to_corerange(b)})
+    shard_spec_q = ttnn.ShardSpec(shard_grid, (padded_num_heads, d), ttnn.ShardOrientation.ROW_MAJOR)
+    height_sharded_memcfg = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec_q)
+
+    k = fa_rand(b, nkv, s, d)
+    v = fa_rand(b, nkv, s, d)
+    tt_k = ttnn.as_tensor(k, device=device, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, memory_config=dram)
+    tt_v = ttnn.as_tensor(v, device=device, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, memory_config=dram)
+
+    start_indices = [min(s // 4 + i, s - 1) for i in range(b)]
+    max_start_idx = max(start_indices)
+    scale = d**-0.5
+    k_chunk_size = get_chunk_size(max_start_idx + 1, s)
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=grid_size,
+        q_chunk_size=padded_num_heads,
+        k_chunk_size=k_chunk_size,
+        exp_approx_mode=False,
+    )
+    compute_kernel_config = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi2,
+        math_approx_mode=False,
+        fp32_dest_acc_en=False,
+        packer_l1_acc=False,
+    )
+
+    q = fa_rand(1, b, nh, d)
+    tt_q = ttnn.as_tensor(
+        q[:, :, :nh],
+        device=device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=height_sharded_memcfg,
+    )
+
+    pos_1d = torch.tensor(start_indices, dtype=torch.int32)
+    tt_pos_1d = ttnn.from_torch(
+        pos_1d,
+        device=device,
+        dtype=ttnn.int32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=dram,
+    )
+
+    try:
+        ttnn.transformer.scaled_dot_product_attention_decode(
+            tt_q,
+            tt_k,
+            tt_v,
+            cur_pos_tensor=tt_pos_1d,
+            scale=scale,
+            program_config=program_config,
+            compute_kernel_config=compute_kernel_config,
+            memory_config=dram,
+        )
+    except RuntimeError as e:
+        pytest.skip(f"cur_pos rank-1 baseline failed: {e}")
+
+    assert (
+        device.num_program_cache_entries() == 1
+    ), f"Expected 1 cache entry after rank-1 cur_pos_tensor, got {device.num_program_cache_entries()}"
+
+    pos_2d = pos_1d.reshape(b, 1)
+    tt_pos_2d = ttnn.from_torch(
+        pos_2d,
+        device=device,
+        dtype=ttnn.int32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=dram,
+    )
+
+    try:
+        ttnn.transformer.scaled_dot_product_attention_decode(
+            tt_q,
+            tt_k,
+            tt_v,
+            cur_pos_tensor=tt_pos_2d,
+            scale=scale,
+            program_config=program_config,
+            compute_kernel_config=compute_kernel_config,
+            memory_config=dram,
+        )
+    except RuntimeError as e:
+        pytest.skip(f"Rank-2 cur_pos on DRAM not supported for this decode path (acceptable): {e}")
+
+    assert device.num_program_cache_entries() == 2, (
+        "Expected 2 program-cache entries when cur_pos_tensor logical shape changes 1D [B] -> 2D [B,1] "
+        f"with identical Q/K/V (DRAM). Got {device.num_program_cache_entries()}. "
+        "If cur_pos_tensor is dropped from compute_program_hash, entries can stay at 1."
     )
 
     device.disable_and_clear_program_cache()
