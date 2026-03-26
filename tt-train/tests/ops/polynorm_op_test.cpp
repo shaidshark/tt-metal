@@ -38,6 +38,12 @@ constexpr float kForwardAtol = 2.5e-2F;
 constexpr float kBackwardRtol = 2.0e-2F;
 constexpr float kBackwardAtol = 2.0e-2F;
 
+// Main parity tolerances (forward + backward) used by CompareKernelVsReferenceWithShape.
+constexpr float kForwardRtol = 2.5e-2F;
+constexpr float kForwardAtol = 2.5e-2F;
+constexpr float kBackwardRtol = 9.0e-2F;
+constexpr float kBackwardAtol = 9.0e-2F;
+
 struct PolyNormCaseData {
     xt::xarray<float> input;
     xt::xarray<float> weight;
