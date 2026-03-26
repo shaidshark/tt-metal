@@ -13,6 +13,7 @@ Key difference from test_matmul_custom_compressed.py (L1 version):
 B lives in DRAM and is streamed in variable-size subblocks.
 """
 
+import numpy as np
 import torch
 from loguru import logger
 
@@ -252,3 +253,211 @@ def test_dram_matmul_compressed_4cores_mixed(device):
 def test_dram_matmul_compressed_4cores_mixed_bfp024(device):
     """[1, 7168] x [7168, 2048], mixed bfp4+bfp2, 2 cores per bank."""
     _run_dram_matmul_custom_compressed(device, 1, 7168, 2048, formats=["bfp4", "bfp2", "bfp0"], cores_per_bank=4)
+
+
+# --- BSPM integration tests ---
+
+
+def test_dram_matmul_bspm_direct(device):
+    """[1, 7168] x [7168, 2048] using CompressedTensor.from_bspm() with real BSPM assignment.
+
+    Tests the BSPM assignment → packed representation → DRAMStreamingMatmulCompressed path
+    at R1 expert gate_proj shape using layer 4 expert 0 codes.
+
+    Requires BSPM_DIR env var pointing to BitSculpt results root.
+    """
+    import os
+    from pathlib import Path
+
+    bspm_dir = os.environ.get("BSPM_DIR")
+    if not bspm_dir:
+        import pytest
+
+        pytest.skip("BSPM_DIR not set")
+
+    from models.demos.deepseek_v3_b1.compressed_tensor.bspm_loader import load_bspm_for_expert
+
+    bspm_path = Path(bspm_dir) / "deepseek-r1-0528" / "layer_4" / "precision_eval" / "precision_map_B_3.5.bspm"
+    if not bspm_path.exists():
+        import pytest
+
+        pytest.skip(f"BSPM file not found: {bspm_path}")
+
+    M, K, N = 1, 7168, 2048
+    tile_w = 32
+    primary_cores_list = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
+    num_banks = len(primary_cores_list)
+
+    n_padded = pad_to_dram_banks(N, tile_w, tile_w * num_banks)
+    per_core_N = n_padded // num_banks
+
+    tiles_h, tiles_w = K // tile_w, n_padded // tile_w
+    assignment = load_bspm_for_expert(
+        str(bspm_path), expert_idx=0, proj_idx=0, tile_rows=K // tile_w, tile_cols=N // tile_w
+    )
+    # Pad assignment columns if n_padded > N
+    if n_padded > N:
+        pad_cols = (n_padded - N) // tile_w
+        assignment = np.pad(assignment, ((0, 0), (0, pad_cols)), constant_values=1)  # pad with bfp4
+
+    torch.manual_seed(0)
+    torch_a = torch.randn((M, K), dtype=torch.bfloat16)
+    torch_b = torch.randn((K, n_padded)).float()
+
+    # Shuffle for DRAM column-major tile order (same as existing tests)
+    torch_b_shuffled = shuffle_tensor_tiles(torch_b, tile_w, num_banks)
+
+    compute_core_grid = ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(c.x, c.y), ttnn.CoreCoord(c.x, c.y)) for c in primary_cores_list]
+    )
+    dram_grid = ttnn.CoreRangeSet(
+        [
+            ttnn.CoreRange(
+                ttnn.CoreCoord(0, 0), ttnn.CoreCoord(device.dram_grid_size().x - 1, device.dram_grid_size().y - 1)
+            )
+        ]
+    )
+    b_mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.DRAM,
+        ttnn.ShardSpec(dram_grid, [K, per_core_N], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+
+    ct = CompressedTensor.from_bspm(torch_b_shuffled, assignment, device=device, memory_config=b_mem_config)
+    logger.info(f"BSPM tile counts: {ct.tile_counts}")
+    assert ct.tile_counts.get("bfp4", 0) > 0, "Expected bfp4 tiles from BSPM assignment"
+    low_p = ct.tile_counts.get("bfp2", 0) + ct.tile_counts.get("bfp0", 0)
+    assert low_p > 0, "Expected bfp2/bfp0 tiles from BSPM assignment at 3.5 b/e"
+
+    torch_expected = (torch_a.float() @ torch_b.float()).bfloat16()
+
+    num_cores = len(primary_cores_list)
+    a_tile = ttnn.Tile([M, tile_w])
+    a_shard_spec = ttnn.ShardSpec(compute_core_grid, [M, K], ttnn.ShardOrientation.ROW_MAJOR)
+    ttnn_a = ttnn.from_torch(
+        torch_a.repeat(num_cores, 1),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, a_shard_spec),
+        tile=a_tile,
+    )
+    out_shard_spec = ttnn.ShardSpec(compute_core_grid, [M, per_core_N], ttnn.ShardOrientation.ROW_MAJOR)
+    ttnn_output = ttnn.from_torch(
+        torch.zeros((M, n_padded), dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, out_shard_spec),
+        tile=ttnn.Tile([M, tile_w]),
+    )
+
+    Kt = K // tile_w
+    subblock_k = Kt // 4 if Kt > 8 else Kt
+    if subblock_k % 2 != 0:
+        subblock_k = max(2, subblock_k - 1)
+
+    ttnn_result = DRAMStreamingMatmulCompressed.op(ttnn_a, ct, ttnn_output, subblock_k=subblock_k)
+    output_torch = ttnn.to_torch(ttnn_result)[..., :N]
+    torch_expected = torch_expected[..., :N]
+
+    passing, pcc = comp_pcc(torch_expected, output_torch, 0.90)
+    logger.info(f"BSPM direct matmul PCC: {pcc}")
+    assert passing, f"BSPM direct matmul PCC too low: {pcc}"
+
+
+def test_dram_matmul_bspm_via_blitz(device):
+    """[1, 7168] x [7168, 2048] via BlitzDecodeWeights(bspm_dir=...) full integration path.
+
+    Tests: BlitzDecodeWeights(bspm_dir) → get_tt_moe_routed_expert_weights()
+    → CompressedTensor.from_bspm() → DRAMStreamingMatmulCompressed.
+
+    This is the first end-to-end hardware test of the real mixed-precision path
+    (as opposed to the simulation path in convert_bspm_weights.py).
+
+    Requires BSPM_DIR env var pointing to BitSculpt results root.
+    """
+    import os
+    from pathlib import Path
+
+    bspm_dir = os.environ.get("BSPM_DIR")
+    if not bspm_dir:
+        import pytest
+
+        pytest.skip("BSPM_DIR not set")
+
+    bspm_path = Path(bspm_dir) / "deepseek-r1-0528" / "layer_4" / "precision_eval" / "precision_map_B_3.5.bspm"
+    if not bspm_path.exists():
+        import pytest
+
+        pytest.skip(f"BSPM file not found: {bspm_path}")
+
+    from models.demos.deepseek_v3_b1.blitz_decode_weights import BlitzDecodeWeights
+
+    M, K, N = 1, 7168, 2048
+    K_down, N_down = 2048, 7168
+    tile_w = 32
+    layer_idx = 4
+
+    torch.manual_seed(0)
+    gate_w = torch.randn(1, K, N).float()
+    up_w = torch.randn(1, K, N).float()
+    down_w = torch.randn(1, K_down, N_down).float()
+
+    bdw = BlitzDecodeWeights(device, bspm_dir=Path(bspm_dir))
+    gate_list, _, _ = bdw.get_tt_moe_routed_expert_weights(
+        gate_w, up_w, down_w, layer_idx=layer_idx, move_to_device=True
+    )
+
+    ct = gate_list[0]
+    assert isinstance(ct, CompressedTensor), f"Expected CompressedTensor, got {type(ct)}"
+    logger.info(f"BlitzDecodeWeights BSPM tile counts: {ct.tile_counts}")
+    assert ct.tile_counts.get("bfp4", 0) > 0, "Expected bfp4 tiles"
+    low_p = ct.tile_counts.get("bfp2", 0) + ct.tile_counts.get("bfp0", 0)
+    assert low_p > 0, "Expected bfp2/bfp0 tiles at 3.5 b/e"
+
+    primary_cores_list = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
+    num_banks = len(primary_cores_list)
+    num_cores = len(primary_cores_list)
+    n_padded = pad_to_dram_banks(N, tile_w, tile_w * num_banks)
+    per_core_N = n_padded // num_banks
+
+    compute_core_grid = ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(c.x, c.y), ttnn.CoreCoord(c.x, c.y)) for c in primary_cores_list]
+    )
+
+    torch_a = torch.randn((M, K), dtype=torch.bfloat16)
+    # Golden uses the original (unshuffled, unquantized) weight
+    torch_expected = (torch_a.float() @ gate_w[0].float()).bfloat16()
+
+    a_shard_spec = ttnn.ShardSpec(compute_core_grid, [M, K], ttnn.ShardOrientation.ROW_MAJOR)
+    ttnn_a = ttnn.from_torch(
+        torch_a.repeat(num_cores, 1),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, a_shard_spec),
+        tile=ttnn.Tile([M, tile_w]),
+    )
+    out_shard_spec = ttnn.ShardSpec(compute_core_grid, [M, per_core_N], ttnn.ShardOrientation.ROW_MAJOR)
+    ttnn_output = ttnn.from_torch(
+        torch.zeros((M, n_padded), dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, out_shard_spec),
+        tile=ttnn.Tile([M, tile_w]),
+    )
+
+    Kt = K // tile_w
+    subblock_k = Kt // 4 if Kt > 8 else Kt
+    if subblock_k % 2 != 0:
+        subblock_k = max(2, subblock_k - 1)
+
+    ttnn_result = DRAMStreamingMatmulCompressed.op(ttnn_a, ct, ttnn_output, subblock_k=subblock_k)
+    output_torch = ttnn.to_torch(ttnn_result)[..., :N]
+    torch_expected = torch_expected[..., :N]
+
+    passing, pcc = comp_pcc(torch_expected, output_torch, 0.90)
+    logger.info(f"BlitzDecodeWeights BSPM matmul PCC: {pcc}")
+    assert passing, f"BlitzDecodeWeights BSPM matmul PCC too low: {pcc}"
