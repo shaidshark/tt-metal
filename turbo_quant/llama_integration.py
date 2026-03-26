@@ -13,6 +13,10 @@ def apply_turbo_quant_to_llama(
     bits: int = 3,
     variant: str = "mse",
     seed: int = 42,
+    outlier_bits: int = 3,
+    normal_bits: int = 2,
+    num_outlier_channels: int = 32,
+    outlier_mode: str = "static",
 ) -> None:
     """Monkey-patch a HuggingFace LlamaForCausalLM to use TurboQuant KV cache.
 
@@ -21,9 +25,13 @@ def apply_turbo_quant_to_llama(
 
     Args:
         model: A LlamaForCausalLM (or similar) model instance.
-        bits: Quantization bit-width.
-        variant: "mse" or "prod".
+        bits: Quantization bit-width (for "mse" and "prod" variants).
+        variant: "mse", "prod", or "outlier".
         seed: Random seed for quantizer initialization.
+        outlier_bits: Bit-width for outlier channels (variant="outlier" only).
+        normal_bits: Bit-width for normal channels (variant="outlier" only).
+        num_outlier_channels: Number of outlier channels (variant="outlier" only).
+        outlier_mode: "static" or "calibration" (variant="outlier" only).
     """
     config = model.config
     num_layers = config.num_hidden_layers
@@ -40,6 +48,10 @@ def apply_turbo_quant_to_llama(
         "seed": seed,
         "device": device,
         "dtype": dtype,
+        "outlier_bits": outlier_bits,
+        "normal_bits": normal_bits,
+        "num_outlier_channels": num_outlier_channels,
+        "outlier_mode": outlier_mode,
     }
 
     # Patch the model's _get_cache or prepare_inputs_for_generation
@@ -64,6 +76,10 @@ def create_turbo_quant_cache(model) -> TurboQuantCache:
         seed=cfg["seed"],
         device=cfg["device"],
         dtype=cfg["dtype"],
+        outlier_bits=cfg["outlier_bits"],
+        normal_bits=cfg["normal_bits"],
+        num_outlier_channels=cfg["num_outlier_channels"],
+        outlier_mode=cfg["outlier_mode"],
     )
 
 
@@ -93,6 +109,10 @@ def generate_with_turbo_quant(
     bits: int = 3,
     variant: str = "mse",
     seed: int = 42,
+    outlier_bits: int = 3,
+    normal_bits: int = 2,
+    num_outlier_channels: int = 32,
+    outlier_mode: str = "static",
     **generate_kwargs,
 ) -> str:
     """Convenience function: generate text with TurboQuant-compressed KV cache.
@@ -102,15 +122,28 @@ def generate_with_turbo_quant(
         tokenizer: Corresponding tokenizer.
         prompt: Input text.
         max_new_tokens: Maximum tokens to generate.
-        bits: Quantization bit-width.
-        variant: "mse" or "prod".
+        bits: Quantization bit-width (for "mse"/"prod" variants).
+        variant: "mse", "prod", or "outlier".
         seed: Random seed.
+        outlier_bits: Bit-width for outlier channels (variant="outlier" only).
+        normal_bits: Bit-width for normal channels (variant="outlier" only).
+        num_outlier_channels: Number of outlier channels (variant="outlier" only).
+        outlier_mode: "static" or "calibration" (variant="outlier" only).
         **generate_kwargs: Additional kwargs passed to model.generate().
 
     Returns:
         Generated text string.
     """
-    apply_turbo_quant_to_llama(model, bits=bits, variant=variant, seed=seed)
+    apply_turbo_quant_to_llama(
+        model,
+        bits=bits,
+        variant=variant,
+        seed=seed,
+        outlier_bits=outlier_bits,
+        normal_bits=normal_bits,
+        num_outlier_channels=num_outlier_channels,
+        outlier_mode=outlier_mode,
+    )
 
     device = next(model.parameters()).device
     inputs = tokenizer(prompt, return_tensors="pt").to(device)

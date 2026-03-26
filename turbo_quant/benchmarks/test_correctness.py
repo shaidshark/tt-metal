@@ -9,7 +9,7 @@ import pytest
 
 from turbo_quant.rotation import generate_rotation_matrix
 from turbo_quant.codebook import TurboQuantCodebook, lloyd_max
-from turbo_quant.quantizer import TurboQuantMSE, TurboQuantProd
+from turbo_quant.quantizer import TurboQuantMSE, TurboQuantProd, OutlierAwareTurboQuant
 
 
 DEVICE = "cpu"
@@ -225,6 +225,146 @@ class TestTurboQuantProd:
             TurboQuantProd(head_dim=128, bits=1)
 
 
+# ---- Outlier-Aware Quantizer tests ----
+
+
+class TestOutlierAwareTurboQuant:
+    @pytest.fixture
+    def quantizer(self):
+        return OutlierAwareTurboQuant(
+            head_dim=128, outlier_bits=3, normal_bits=2,
+            num_outlier_channels=32, device=DEVICE, dtype=DTYPE,
+        )
+
+    def test_effective_bits(self, quantizer):
+        """Effective bits should be (32*3 + 96*2) / 128 = 2.25."""
+        assert abs(quantizer.effective_bits - 2.25) < 1e-6
+
+    def test_shape_preservation(self, quantizer):
+        """Output shapes should match input."""
+        x = torch.randn(2, 8, 16, 128, device=DEVICE)
+        indices, norms = quantizer.quantize(x)
+        assert indices.shape == (2, 8, 16, 128)
+        assert norms.shape == (2, 8, 16, 1)
+
+        x_rec = quantizer.dequantize(indices, norms)
+        assert x_rec.shape == x.shape
+
+    def test_lower_mse_than_uniform_2bit(self, quantizer):
+        """Outlier-aware 2.5-bit should have lower MSE than uniform 2-bit."""
+        torch.manual_seed(0)
+        x = torch.randn(4, 8, 32, 128, device=DEVICE)
+
+        # Uniform 2-bit
+        q2 = TurboQuantMSE(head_dim=128, bits=2, device=DEVICE, dtype=DTYPE)
+        idx2, n2 = q2.quantize(x)
+        mse_2bit = ((x - q2.dequantize(idx2, n2)) ** 2).mean().item()
+
+        # Outlier-aware 2.5-bit
+        idx_o, n_o = quantizer.quantize(x)
+        mse_outlier = ((x - quantizer.dequantize(idx_o, n_o)) ** 2).mean().item()
+
+        assert mse_outlier < mse_2bit, (
+            f"Outlier 2.5-bit MSE ({mse_outlier:.6f}) should be < uniform 2-bit ({mse_2bit:.6f})"
+        )
+
+    def test_higher_mse_than_uniform_3bit(self, quantizer):
+        """Outlier-aware 2.5-bit should have higher MSE than uniform 3-bit."""
+        torch.manual_seed(0)
+        x = torch.randn(4, 8, 32, 128, device=DEVICE)
+
+        # Uniform 3-bit
+        q3 = TurboQuantMSE(head_dim=128, bits=3, device=DEVICE, dtype=DTYPE)
+        idx3, n3 = q3.quantize(x)
+        mse_3bit = ((x - q3.dequantize(idx3, n3)) ** 2).mean().item()
+
+        # Outlier-aware 2.5-bit
+        idx_o, n_o = quantizer.quantize(x)
+        mse_outlier = ((x - quantizer.dequantize(idx_o, n_o)) ** 2).mean().item()
+
+        assert mse_outlier > mse_3bit, (
+            f"Outlier 2.5-bit MSE ({mse_outlier:.6f}) should be > uniform 3-bit ({mse_3bit:.6f})"
+        )
+
+    def test_calibration_mode(self):
+        """Calibration should pick high-variance channels as outliers."""
+        torch.manual_seed(42)
+        q = OutlierAwareTurboQuant(
+            head_dim=128, outlier_bits=3, normal_bits=2,
+            num_outlier_channels=32, outlier_mode="static",
+            device=DEVICE, dtype=DTYPE,
+        )
+
+        # Create data with known outlier channels: first 32 have 10x variance
+        calib_data = torch.randn(1000, 128, device=DEVICE)
+        calib_data[:, :32] *= 10.0
+
+        q.calibrate(calib_data)
+
+        # After calibration, outlier indices should overlap heavily with 0..31
+        outlier_set = set(q._outlier_idx.tolist())
+        expected = set(range(32))
+        overlap = len(outlier_set & expected)
+        assert overlap >= 28, (
+            f"Calibration should detect most of the high-variance channels, got {overlap}/32"
+        )
+
+    def test_calibration_improves_mse(self):
+        """Calibration-based outlier detection should improve MSE on data with outlier structure."""
+        torch.manual_seed(42)
+        d = 128
+
+        # Data where certain channels have much higher variance
+        x = torch.randn(4, 8, 32, d, device=DEVICE)
+        x[..., :32] *= 5.0  # First 32 channels are outliers
+
+        # Static (arbitrary) outlier selection
+        q_static = OutlierAwareTurboQuant(
+            head_dim=d, outlier_bits=3, normal_bits=2,
+            num_outlier_channels=32, outlier_mode="static",
+            device=DEVICE, dtype=DTYPE,
+        )
+        idx_s, n_s = q_static.quantize(x)
+        mse_static = ((x - q_static.dequantize(idx_s, n_s)) ** 2).mean().item()
+
+        # Calibrated outlier selection
+        q_calib = OutlierAwareTurboQuant(
+            head_dim=d, outlier_bits=3, normal_bits=2,
+            num_outlier_channels=32, outlier_mode="static",
+            device=DEVICE, dtype=DTYPE,
+        )
+        q_calib.calibrate(x.reshape(-1, d))
+        idx_c, n_c = q_calib.quantize(x)
+        mse_calib = ((x - q_calib.dequantize(idx_c, n_c)) ** 2).mean().item()
+
+        assert mse_calib <= mse_static, (
+            f"Calibrated MSE ({mse_calib:.6f}) should be <= static MSE ({mse_static:.6f})"
+        )
+
+    def test_different_bit_configs(self):
+        """Various outlier/normal bit combinations should work."""
+        configs = [
+            (4, 2, 32),   # 4-bit outlier, 2-bit normal → 2.5 effective
+            (4, 3, 64),   # 4-bit outlier, 3-bit normal → 3.5 effective
+            (3, 1, 32),   # 3-bit outlier, 1-bit normal → 1.5 effective
+        ]
+        x = torch.randn(1, 8, 4, 128, device=DEVICE)
+        for o_bits, n_bits, n_outlier in configs:
+            q = OutlierAwareTurboQuant(
+                head_dim=128, outlier_bits=o_bits, normal_bits=n_bits,
+                num_outlier_channels=n_outlier, device=DEVICE, dtype=DTYPE,
+            )
+            idx, norms = q.quantize(x)
+            x_rec = q.dequantize(idx, norms)
+            assert x_rec.shape == x.shape
+            assert not torch.isnan(x_rec).any()
+
+    def test_invalid_num_outlier_channels(self):
+        """Should raise if num_outlier_channels >= head_dim."""
+        with pytest.raises(ValueError):
+            OutlierAwareTurboQuant(head_dim=128, num_outlier_channels=128)
+
+
 # ---- KV Cache tests ----
 
 
@@ -279,6 +419,27 @@ class TestTurboQuantCache:
         assert compressed_bytes < fp16_bytes, (
             f"Compressed ({compressed_bytes}) should be smaller than FP16 ({fp16_bytes})"
         )
+
+    def test_outlier_variant_cache(self):
+        from turbo_quant.kv_cache import TurboQuantCache
+
+        cache = TurboQuantCache(
+            num_layers=2, head_dim=128, bits=3, variant="outlier",
+            outlier_bits=3, normal_bits=2, num_outlier_channels=32,
+            device=DEVICE, dtype=DTYPE,
+        )
+        keys = torch.randn(1, 8, 16, 128, device=DEVICE)
+        values = torch.randn(1, 8, 16, 128, device=DEVICE)
+        k_out, v_out = cache.update(keys, values, layer_idx=0)
+        assert k_out.shape == (1, 8, 16, 128)
+        assert cache.get_seq_length(0) == 16
+
+        # Decode step
+        k2 = torch.randn(1, 8, 1, 128, device=DEVICE)
+        v2 = torch.randn(1, 8, 1, 128, device=DEVICE)
+        k_out2, v_out2 = cache.update(k2, v2, layer_idx=0)
+        assert k_out2.shape == (1, 8, 17, 128)
+        assert cache.get_seq_length(0) == 17
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 from typing import Optional
 
-from turbo_quant.quantizer import TurboQuantMSE, TurboQuantProd
+from turbo_quant.quantizer import TurboQuantMSE, TurboQuantProd, OutlierAwareTurboQuant
 
 
 class TurboQuantCache:
@@ -25,16 +25,25 @@ class TurboQuantCache:
         seed: int = 42,
         device: torch.device | str = "cpu",
         dtype: torch.dtype = torch.float16,
+        outlier_bits: int = 3,
+        normal_bits: int = 2,
+        num_outlier_channels: int = 32,
+        outlier_mode: str = "static",
     ):
         """
         Args:
             num_layers: Number of transformer layers.
             head_dim: Dimension of each attention head.
-            bits: Quantization bit-width (2, 3, or 4).
-            variant: "mse" for TurboQuantMSE, "prod" for TurboQuantProd.
+            bits: Quantization bit-width (2, 3, or 4). Used for "mse" and "prod" variants.
+            variant: "mse" for TurboQuantMSE, "prod" for TurboQuantProd,
+                     "outlier" for OutlierAwareTurboQuant.
             seed: Random seed for rotation/projection matrices.
             device: Target device.
             dtype: Computation dtype.
+            outlier_bits: Bit-width for outlier channels (only used when variant="outlier").
+            normal_bits: Bit-width for normal channels (only used when variant="outlier").
+            num_outlier_channels: Number of outlier channels (only used when variant="outlier").
+            outlier_mode: "static" or "calibration" (only used when variant="outlier").
         """
         self.num_layers = num_layers
         self.head_dim = head_dim
@@ -44,14 +53,33 @@ class TurboQuantCache:
         self.dtype = dtype
 
         # Create quantizer
-        QuantizerCls = TurboQuantProd if variant == "prod" else TurboQuantMSE
-        self.quantizer = QuantizerCls(
-            head_dim=head_dim,
-            bits=bits,
-            seed=seed,
-            device=device,
-            dtype=dtype,
-        )
+        if variant == "outlier":
+            self.quantizer = OutlierAwareTurboQuant(
+                head_dim=head_dim,
+                outlier_bits=outlier_bits,
+                normal_bits=normal_bits,
+                num_outlier_channels=num_outlier_channels,
+                outlier_mode=outlier_mode,
+                seed=seed,
+                device=device,
+                dtype=dtype,
+            )
+        elif variant == "prod":
+            self.quantizer = TurboQuantProd(
+                head_dim=head_dim,
+                bits=bits,
+                seed=seed,
+                device=device,
+                dtype=dtype,
+            )
+        else:
+            self.quantizer = TurboQuantMSE(
+                head_dim=head_dim,
+                bits=bits,
+                seed=seed,
+                device=device,
+                dtype=dtype,
+            )
 
         # Storage for compressed KV per layer
         # Each entry is a dict with quantized components
@@ -149,6 +177,7 @@ class TurboQuantCache:
                 "residual_norms": res_norms,
             }
         else:
+            # Works for both "mse" and "outlier" — both return (indices, norms)
             indices, norms = self.quantizer.quantize(x)
             return {"indices": indices, "norms": norms}
 
@@ -162,6 +191,7 @@ class TurboQuantCache:
                 cache_dict["residual_norms"],
             )
         else:
+            # Works for both "mse" and "outlier"
             return self.quantizer.dequantize(cache_dict["indices"], cache_dict["norms"])
 
     def _append_quantized(self, existing: dict | None, new: dict) -> dict:
