@@ -165,6 +165,7 @@ class CompressedTensor:
         memory_config=None,
         assignment_memory_config=None,
         tile_hw: int = DEFAULT_TILE_HW,
+        min_shard_bytes: int = 0,
     ) -> None:
         assert (
             memory_config is not None and memory_config.is_sharded()
@@ -201,6 +202,7 @@ class CompressedTensor:
         ), f"Assignment shape {assignment.shape} doesn't match tile grid ({self.tiles_h}, {self.tiles_w})"
 
         self._assignment_flat = assignment.astype(np.int8).ravel().copy()
+        self._min_shard_bytes = min_shard_bytes
         self._pack_data_and_assignment(tensor, memory_config, assignment_memory_config, device)
 
     # ==================================================================
@@ -236,6 +238,7 @@ class CompressedTensor:
         memory_config=None,
         assignment_memory_config=None,
         tile_hw: int = DEFAULT_TILE_HW,
+        min_shard_bytes: int = 0,
     ) -> CompressedTensor:
         """Create CompressedTensor from a pre-computed assignment (e.g., BitSculpt BSPM).
 
@@ -254,6 +257,10 @@ class CompressedTensor:
             memory_config: ttnn.MemoryConfig (must be sharded).
             assignment_memory_config: Optional separate memory config for assignment tensor.
             tile_hw: Tile dimension (default 32).
+            min_shard_bytes: Minimum packed bytes per DRAM shard. When allocating multiple
+                experts, pass the same value (the maximum shard size across all experts) to
+                guarantee uniform DRAM strides. Required for DRAMStreamingMatmul's
+                base_addr + expert_idx * stride_bytes indexing to address experts correctly.
 
         Returns:
             CompressedTensor with the BSPM-driven precision assignment.
@@ -280,6 +287,7 @@ class CompressedTensor:
             memory_config=memory_config,
             assignment_memory_config=assignment_memory_config,
             tile_hw=tile_hw,
+            min_shard_bytes=min_shard_bytes,
         )
 
     @classmethod
@@ -458,6 +466,8 @@ class CompressedTensor:
             tile_mant_bits.extend(mant_list)
 
         max_shard_bytes = _align(max(shard_raw_sizes), _get_alignment(memory_config.buffer_type))
+        if self._min_shard_bytes > max_shard_bytes:
+            max_shard_bytes = self._min_shard_bytes
         data_torch = self._concat_shards_padded(shard_chunks, shard_raw_sizes, max_shard_bytes, memory_config)
         corrected_config = self._make_sharded_mem_config(memory_config, max_shard_bytes)
 
