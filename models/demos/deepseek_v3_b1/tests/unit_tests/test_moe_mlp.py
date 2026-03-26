@@ -1662,9 +1662,12 @@ def test_moe_fused_bspm(device, get_reference_model_state_dict):
     Validates Phase 3 path: BlitzDecodeWeights(bspm_dir) → CompressedTensor.from_bspm()
     → MoeOp → DRAMStreamingMatmulCompressed.
 
-    Requires env vars:
-      DEEPSEEK_V3_HF_MODEL — path to dequantized R1-0528 checkpoint
-      BSPM_DIR             — path to BitSculpt results root (contains deepseek-r1-0528/ subdir)
+    Requires env var:
+      BSPM_DIR — path to BitSculpt results root (contains deepseek-r1-0528/ subdir)
+
+    Uses random weights (no real checkpoint needed) — the BSPM codes are what drive the
+    mixed-precision tile assignment. The float golden is computed from the same random
+    weights, so PCC validates kernel correctness independent of weight values.
 
     PCC threshold is 0.90 (lower than 0.97 for uniform BFP4 — 3.5 b/e uses ~35% bfp2/zero tiles).
     """
@@ -1684,7 +1687,6 @@ def test_moe_fused_bspm(device, get_reference_model_state_dict):
         is_moe=True,
         seed=RoutedExpert.SEED,
         num_routed_experts=1,
-        random_weights=False,
     )
 
     r = create_routed_expert_tensors(
