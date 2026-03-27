@@ -268,7 +268,6 @@ def _run_one_decode_step(
     """Run one RowBatchedModel decode forward step and return logits on CPU."""
     dp_factor = mesh_device.shape[1]
     batches_per_device = USERS_PER_ROW // dp_factor
-    blocks_per_batch = paged_config.max_num_blocks // batches_per_device
 
     # Empty KV caches (position 0, no prior context)
     cache_dim = hf_config.kv_lora_rank + hf_config.qk_rope_head_dim
