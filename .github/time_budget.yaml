@@ -99,6 +99,11 @@ scaleout:
     wh_galaxy: 100
     bh_galaxy: 60
 
+runtime:
+  unit:
+    wh_n150_civ2: 92
+    bh_p150b_civ2: 92
+
 models:
   e2e:
     wh_llmbox: 198
