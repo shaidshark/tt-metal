@@ -1716,6 +1716,9 @@ class BlitzDecodeWeights:
             Same-shape tensor with tiles rearranged per shard.
         """
         orig_shape = tensor.shape
+        orig_dtype = tensor.dtype
+        if tensor.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+            tensor = tensor.float()
         K, N = orig_shape[-2], orig_shape[-1]
 
         lcm = tile_size * num_banks
@@ -1756,7 +1759,7 @@ class BlitzDecodeWeights:
         if needs_padding:
             shuffled = shuffled[:, :, :N]
 
-        return shuffled.reshape(*orig_shape)
+        return shuffled.reshape(*orig_shape).to(orig_dtype)
 
     @staticmethod
     def _shuffle_dram_assignment(assignment: np.ndarray, num_banks: int) -> np.ndarray:
