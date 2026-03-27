@@ -8,6 +8,9 @@
 # BUG #3: test_attn_mask_smaller_then_larger_seq_program_cache_distinct (varying KV/mask sequence length)
 # BUG #4: test_mla_head_dim_v_change_program_cache_distinct (MLA V / head_dim_v in program-cache key)
 # BUG #5: test_cur_pos_dram_then_sharded in test_sdpa_decode_cache_hash.py (buffer); test_cur_pos_tensor_rank1_then_rank2_same_dram_same_qkv here (shape [B] vs [B,1])
+# BUG #6: test_sdpa_decode_device_operation_cpp_includes_qkv_logical_padded_shape_key (fails if explicit qkv hash removed from C++)
+
+from pathlib import Path
 
 import pytest
 import torch
@@ -505,6 +508,31 @@ def test_mla_head_dim_v_change_program_cache_distinct(device):
     )
 
     device.disable_and_clear_program_cache()
+
+
+def test_sdpa_decode_device_operation_cpp_includes_qkv_logical_padded_shape_key():
+    """Bug #6 regression guard: explicit Q/K/V logical + padded shapes in compute_program_hash.
+
+    Changing only K/V sequence length does *not* fail if `qkv_logical_padded_shape_key` is removed from C++,
+    because K.logical_shape already changes and the tensor hash changes. This test fails if the audited
+    fingerprint is deleted from sdpa_decode_device_operation.cpp (removal detection).
+    """
+    repo_root = Path(__file__).resolve().parents[5]
+    cpp_path = repo_root / "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_device_operation.cpp"
+    assert cpp_path.is_file(), f"Expected {cpp_path}"
+    text = cpp_path.read_text(encoding="utf-8")
+    assert "qkv_logical_padded_shape_key" in text
+    assert "tensor_args.q.logical_shape()" in text
+    assert "tensor_args.q.padded_shape()" in text
+    assert "tensor_args.k.logical_shape()" in text
+    assert "tensor_args.k.padded_shape()" in text
+    assert "tensor_args.v.has_value()" in text
+    assert "tensor_args.v->logical_shape()" in text
+    assert "tensor_args.v->padded_shape()" in text
+    assert "hash_operation<SdpaDecodeDeviceOperation>" in text
+    assert (
+        "qkv_logical_padded_shape_key" in text.split("hash_operation<SdpaDecodeDeviceOperation>", 1)[1]
+    ), "qkv_logical_padded_shape_key must be an argument to hash_operation<SdpaDecodeDeviceOperation>"
 
 
 @pytest.mark.timeout(300)

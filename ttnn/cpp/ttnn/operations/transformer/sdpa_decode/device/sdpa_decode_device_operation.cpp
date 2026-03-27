@@ -405,8 +405,22 @@ Tensor SdpaDecodeDeviceOperation::create_output_tensors(
 
 ttsl::hash::hash_t SdpaDecodeDeviceOperation::compute_program_hash(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
-    // Bug #5 / audit: cur_pos_tensor must split the program cache on logical rank/shape (e.g. [B] vs [B,1]) even when
-    // the full Tensor hash path does not distinguish them. Same idea as explicit logical_shape in the hash.
+    // TensorSpec hashing uses logical_shape + tensor_layout only, not cached_padded_shape_. Mix
+    // logical and padded shapes explicitly so program cache keys track tile/CB geometry from padded extents.
+    const ttsl::hash::hash_t qkv_logical_padded_shape_key = [&] {
+        ttsl::hash::hash_t h = ttsl::hash::hash_objects_with_default_seed(
+            tensor_args.q.logical_shape(),
+            tensor_args.q.padded_shape(),
+            tensor_args.k.logical_shape(),
+            tensor_args.k.padded_shape());
+        if (tensor_args.v.has_value()) {
+            h = ttsl::hash::hash_objects(h, tensor_args.v->logical_shape(), tensor_args.v->padded_shape());
+        }
+        return h;
+    }();
+
+    // Hash the full optional Tensor for layout/memory/placement; hash logical_shape separately
+    // so rank and extents always contribute to the program-cache key
     const ttsl::hash::hash_t cur_pos_tensor_logical_shape_key =
         tensor_args.cur_pos_tensor.has_value()
             ? ttsl::hash::hash_objects_with_default_seed(tensor_args.cur_pos_tensor->logical_shape())
@@ -428,6 +442,7 @@ ttsl::hash::hash_t SdpaDecodeDeviceOperation::compute_program_hash(
         tensor_args.q,
         tensor_args.k,
         tensor_args.v,
+        qkv_logical_padded_shape_key,
         tensor_args.page_table_tensor,
         tensor_args.attention_sink,
         tensor_args.attn_mask,
