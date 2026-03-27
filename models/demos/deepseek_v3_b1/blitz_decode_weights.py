@@ -561,11 +561,14 @@ class GATE_UP_PROJ_SingleDeviceOverlapSpec:
         """
         sh, sw = self.shard_shape
         num_shards = self.k_parallel * self.n_parallel
+        orig_dtype = weights.dtype
+        if weights.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+            weights = weights.float()
         block_shards = (
             weights.reshape(self.k_parallel, sh, self.n_parallel, sw).permute(0, 2, 1, 3).reshape(num_shards, sh, sw)
         )
         perm = self._crs_shard_permutation(core_range_set)
-        return block_shards[list(perm)].reshape(-1, sw).contiguous()
+        return block_shards[list(perm)].reshape(-1, sw).contiguous().to(orig_dtype)
 
 
 GATE_UP_PROJ_SINGLE_DEVICE_OVERLAP_SPEC = GATE_UP_PROJ_SingleDeviceOverlapSpec()
