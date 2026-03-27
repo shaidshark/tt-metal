@@ -808,14 +808,26 @@ class BlitzDecodeWeights:
             mesh_mapper = ttnn.ShardTensor2dMesh(self._device, mesh_shape=mesh_shape, dims=(None, 1))
         device_for_torch = self._device if move_to_device else None
 
-        fused = ttnn.from_torch(
-            combined,
-            dtype=ttnn.bfloat8_b,
-            layout=ttnn.TILE_LAYOUT,
-            device=device_for_torch,
-            memory_config=mem_config,
-            mesh_mapper=mesh_mapper,
-        )
+        if device_for_torch is not None:
+            # from_torch with L1 WIDTH_SHARDED + device + mesh_mapper fails in one step;
+            # encode to DRAM first, then reshard to L1.
+            fused = ttnn.from_torch(
+                combined,
+                dtype=ttnn.bfloat8_b,
+                layout=ttnn.TILE_LAYOUT,
+                device=device_for_torch,
+                mesh_mapper=mesh_mapper,
+            )
+            fused = ttnn.to_memory_config(fused, mem_config)
+        else:
+            fused = ttnn.from_torch(
+                combined,
+                dtype=ttnn.bfloat8_b,
+                layout=ttnn.TILE_LAYOUT,
+                device=device_for_torch,
+                memory_config=mem_config,
+                mesh_mapper=mesh_mapper,
+            )
 
         # -- Build OverlappedTensor views --------------------------------
         tile = fused.get_tile()
@@ -1004,14 +1016,24 @@ class BlitzDecodeWeights:
             mesh_mapper = ttnn.ShardTensor2dMesh(self._device, mesh_shape=mesh_shape, dims=(None, 1))
         device_for_torch = self._device if move_to_device else None
 
-        fused = ttnn.from_torch(
-            combined,
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=device_for_torch,
-            memory_config=mem_config,
-            mesh_mapper=mesh_mapper,
-        )
+        if device_for_torch is not None:
+            fused = ttnn.from_torch(
+                combined,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=device_for_torch,
+                mesh_mapper=mesh_mapper,
+            )
+            fused = ttnn.to_memory_config(fused, mem_config)
+        else:
+            fused = ttnn.from_torch(
+                combined,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=device_for_torch,
+                memory_config=mem_config,
+                mesh_mapper=mesh_mapper,
+            )
 
         # -- Build OverlappedTensor views --------------------------------
         tile_32x32 = (cfg.tile_h, cfg.tile_w)
@@ -1161,14 +1183,24 @@ class BlitzDecodeWeights:
             mesh_mapper = ttnn.ShardTensor2dMesh(self._device, mesh_shape=mesh_shape, dims=(None, 0))
         device_for_torch = self._device if move_to_device else None
 
-        fused = ttnn.from_torch(
-            combined,
-            dtype=ttnn.bfloat8_b,
-            layout=ttnn.TILE_LAYOUT,
-            device=device_for_torch,
-            memory_config=mem_config,
-            mesh_mapper=mesh_mapper,
-        )
+        if device_for_torch is not None:
+            fused = ttnn.from_torch(
+                combined,
+                dtype=ttnn.bfloat8_b,
+                layout=ttnn.TILE_LAYOUT,
+                device=device_for_torch,
+                mesh_mapper=mesh_mapper,
+            )
+            fused = ttnn.to_memory_config(fused, mem_config)
+        else:
+            fused = ttnn.from_torch(
+                combined,
+                dtype=ttnn.bfloat8_b,
+                layout=ttnn.TILE_LAYOUT,
+                device=device_for_torch,
+                memory_config=mem_config,
+                mesh_mapper=mesh_mapper,
+            )
 
         # -- Build OverlappedTensor views --------------------------------
         tile = fused.get_tile()
@@ -1294,14 +1326,24 @@ class BlitzDecodeWeights:
             gu_mapper = ttnn.ShardTensor2dMesh(self._device, mesh_shape=(mesh_rows, mesh_cols), dims=(0, 1))
         device_gu = self._device if move_to_device else None
 
-        fused = ttnn.from_torch(
-            gu_combined,
-            dtype=ttnn.bfloat4_b,
-            layout=ttnn.TILE_LAYOUT,
-            device=device_gu,
-            memory_config=gu_mem,
-            mesh_mapper=gu_mapper,
-        )
+        if device_gu is not None:
+            fused = ttnn.from_torch(
+                gu_combined,
+                dtype=ttnn.bfloat4_b,
+                layout=ttnn.TILE_LAYOUT,
+                device=device_gu,
+                mesh_mapper=gu_mapper,
+            )
+            fused = ttnn.to_memory_config(fused, gu_mem)
+        else:
+            fused = ttnn.from_torch(
+                gu_combined,
+                dtype=ttnn.bfloat4_b,
+                layout=ttnn.TILE_LAYOUT,
+                device=device_gu,
+                memory_config=gu_mem,
+                mesh_mapper=gu_mapper,
+            )
 
         tile = fused.get_tile()
         ts = tuple(tile.tile_shape)
@@ -1360,15 +1402,26 @@ class BlitzDecodeWeights:
         )
         dp_mem = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, dp_shard_spec)
 
-        down_tensor = ttnn.from_torch(
-            dp_combined,
-            dtype=ttnn.bfloat4_b,
-            layout=ttnn.TILE_LAYOUT,
-            device=device_dp,
-            memory_config=dp_mem,
-            tile=ttnn.Tile([32, 32]),
-            mesh_mapper=dp_mapper,
-        )
+        if device_dp is not None:
+            down_tensor = ttnn.from_torch(
+                dp_combined,
+                dtype=ttnn.bfloat4_b,
+                layout=ttnn.TILE_LAYOUT,
+                device=device_dp,
+                tile=ttnn.Tile([32, 32]),
+                mesh_mapper=dp_mapper,
+            )
+            down_tensor = ttnn.to_memory_config(down_tensor, dp_mem)
+        else:
+            down_tensor = ttnn.from_torch(
+                dp_combined,
+                dtype=ttnn.bfloat4_b,
+                layout=ttnn.TILE_LAYOUT,
+                device=device_dp,
+                memory_config=dp_mem,
+                tile=ttnn.Tile([32, 32]),
+                mesh_mapper=dp_mapper,
+            )
 
         return gate_ov, up_ov, down_tensor
 
