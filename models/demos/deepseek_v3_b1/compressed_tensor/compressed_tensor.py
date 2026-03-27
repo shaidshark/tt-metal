@@ -203,7 +203,29 @@ class CompressedTensor:
 
         self._assignment_flat = assignment.astype(np.int8).ravel().copy()
         self._min_shard_bytes = min_shard_bytes
+        self._memory_config = memory_config
         self._pack_data_and_assignment(tensor, memory_config, assignment_memory_config, device)
+
+    # ==================================================================
+    # ttnn.Tensor compatibility interface (used by MoeOp / setup_dram_matmul)
+    # ==================================================================
+
+    @property
+    def dtype(self):
+        """Logical dtype for CB setup — bfloat4_b (max tile size, matches uniform path)."""
+        return ttnn.bfloat4_b
+
+    def get_tile(self):
+        """Return the standard 32×32 tile used by the compressed kernel."""
+        return ttnn.Tile((32, 32))
+
+    def memory_config(self):
+        """Return the original sharded MemoryConfig passed at construction."""
+        return self._memory_config
+
+    def buffer_address(self):
+        """Return the DRAM buffer address of the packed data tensor."""
+        return self.data.buffer_address()
 
     # ==================================================================
     # Public API
@@ -337,6 +359,7 @@ class CompressedTensor:
         obj._assignment_flat = assignment_2d.astype(np.int8).ravel().copy()
         obj._tile_mant_bits = []  # not populated; to_torch() will not work
 
+        obj._memory_config = original_memory_config
         obj._shard_mapping = compute_shard_page_mapping((K, N_padded), original_memory_config, tile_hw)
         obj._core_assignment = obj._build_core_assignment()
 

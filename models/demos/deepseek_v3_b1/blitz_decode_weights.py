@@ -202,8 +202,11 @@ class QAB_KVA_PROJ_SingleDeviceOverlapSpec:
         """Reorder kv_a_proj shards for the KV cache branch core layout."""
         kv_h, kv_w = weights.shape
         kv_num_cores = self.kv_core_range_set.num_cores()
+        orig_dtype = weights.dtype
+        if weights.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+            weights = weights.float()
         shards = weights.reshape(kv_h, kv_num_cores, kv_w // kv_num_cores)
-        return shards[:, list(self.kv_a_proj_shard_order), :].reshape(kv_h, kv_w)
+        return shards[:, list(self.kv_a_proj_shard_order), :].reshape(kv_h, kv_w).to(orig_dtype)
 
 
 QAB_KVA_PROJ_SINGLE_DEVICE_OVERLAP_SPEC = QAB_KVA_PROJ_SingleDeviceOverlapSpec()
@@ -1498,6 +1501,9 @@ class BlitzDecodeWeights:
                     # Shuffle tiles to DRAM column-major read order (same as uniform bfloat4_b path)
                     w_shuffled = BlitzDecodeWeights._shuffle_dram_tiles(w.unsqueeze(0), tile_w, num_banks).squeeze(0)
 
+                    # Permute assignment to match shuffled tile order
+                    assignment = BlitzDecodeWeights._shuffle_dram_assignment(assignment, num_banks)
+
                     # Create CompressedTensor with BSPM assignment, padded to uniform shard size
                     ct = CompressedTensor.from_bspm(
                         w_shuffled.float(),
@@ -1726,6 +1732,36 @@ class BlitzDecodeWeights:
             shuffled = shuffled[:, :, :N]
 
         return shuffled.reshape(*orig_shape)
+
+    @staticmethod
+    def _shuffle_dram_assignment(assignment: np.ndarray, num_banks: int) -> np.ndarray:
+        """Apply the same tile permutation as _shuffle_dram_tiles to a BSPM assignment.
+
+        _shuffle_dram_tiles reorders tiles within each DRAM shard from row-major to
+        column-major (output position i ← source position (i%K_tiles)*per_N_tiles + i//K_tiles).
+        The assignment must follow the same permutation so each assignment code stays
+        with its corresponding packed tile bytes.
+
+        Args:
+            assignment: (tiles_h, tiles_w) numpy array of tt-metal format codes.
+            num_banks: Number of DRAM banks (shards).
+
+        Returns:
+            Permuted assignment of the same shape.
+        """
+        tiles_h, tiles_w = assignment.shape
+        per_N_tiles = tiles_w // num_banks
+        K_tiles = tiles_h
+        num_tiles_per_shard = K_tiles * per_N_tiles
+
+        i = np.arange(num_tiles_per_shard)
+        source_idx = (i % K_tiles) * per_N_tiles + (i // K_tiles)
+
+        result = np.empty_like(assignment)
+        for b in range(num_banks):
+            shard = assignment[:, b * per_N_tiles : (b + 1) * per_N_tiles].ravel()
+            result[:, b * per_N_tiles : (b + 1) * per_N_tiles] = shard[source_idx].reshape(K_tiles, per_N_tiles)
+        return result
 
     @staticmethod
     def _compute_bspm_max_shard_bytes(
