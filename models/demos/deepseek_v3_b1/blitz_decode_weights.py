@@ -1455,7 +1455,7 @@ class BlitzDecodeWeights:
         """
         device = self._device
         tile_w = 32
-        num_banks = device.dram_grid_size().x
+        num_banks = device.dram_grid_size().x * device.dram_grid_size().y
         mesh_mapper = ttnn.ReplicateTensorToMesh(device)
         device_for_torch = device if move_to_device else None
 
@@ -1656,7 +1656,7 @@ class BlitzDecodeWeights:
 
         device = self._device
         tile_w = 32
-        num_banks = device.dram_grid_size().x
+        num_banks = device.dram_grid_size().x * device.dram_grid_size().y
         mesh_rows = device.shape[0]
         mesh_cols = device.shape[1]
         mesh_mapper = ttnn.ShardTensor2dMesh(device, mesh_shape=(mesh_rows, mesh_cols), dims=(0, 1))
