@@ -265,7 +265,6 @@ def create_routed_expert_tensors(
     state_dict,
     is_moe=True,
     layer_idx=None,
-    bspm_dir=None,
 ):
     """
     Create all tensors needed for MoE routed expert test.
@@ -316,7 +315,7 @@ def create_routed_expert_tensors(
     gate_scaling_factor = RoutedExpert.GATE_SCALING_FACTOR
 
     # ── Use provided state dict (gate weight/bias/rmsnorm_gamma all from state dict) ──
-    bdw = BlitzDecodeWeights(device, bspm_dir=bspm_dir)
+    bdw = BlitzDecodeWeights(device)
     if layer_idx is None:
         layer_idx = ROUTED_EXPERT_LAYER_IDX if is_moe else DENSE_LAYER_IDX
     layer_key = f"model.layers.{layer_idx}"
@@ -1651,161 +1650,3 @@ def test_mlp_with_reduce(
     assert passing_ref, f"Reference MLP comparison PCC failed: {pcc_ref}"
 
     logger.info("MoeOp no-routing with reduce test PASSED!")
-
-
-@skip_for_wormhole_b0("This test is for blackhole")
-@pytest.mark.requires_grid_size((13, 10))
-@pytest.mark.timeout(1200)
-def test_moe_fused_bspm(device, get_reference_model_state_dict):
-    """Test fused MoE with real BSPM-driven mixed-precision weights.
-
-    Validates Phase 3 path: BlitzDecodeWeights(bspm_dir) → CompressedTensor.from_bspm()
-    → MoeOp → DRAMStreamingMatmulCompressed.
-
-    Requires env var:
-      BSPM_DIR — path to BitSculpt results root (contains deepseek-r1-0528/ subdir)
-
-    Uses random weights (no real checkpoint needed) — the BSPM codes are what drive the
-    mixed-precision tile assignment. The float golden is computed from the same random
-    weights, so PCC validates kernel correctness independent of weight values.
-
-    PCC threshold is 0.90 (lower than 0.97 for uniform BFP4 — 3.5 b/e uses ~35% bfp2/zero tiles).
-    """
-    import os
-
-    bspm_dir = os.environ.get("BSPM_DIR")
-    if not bspm_dir:
-        pytest.skip("BSPM_DIR not set — skipping real mixed-precision path test")
-
-    M = RoutedExpert.M
-    K = RoutedExpert.K
-
-    logger.info(f"Testing fused MoE with BSPM mixed-precision: layer={ROUTED_EXPERT_LAYER_IDX}, bspm_dir={bspm_dir}")
-
-    state_dict = get_reference_model_state_dict(
-        layer_idx=ROUTED_EXPERT_LAYER_IDX,
-        is_moe=True,
-        seed=RoutedExpert.SEED,
-        num_routed_experts=1,
-    )
-
-    r = create_routed_expert_tensors(
-        device,
-        use_hardcoded_expert_index=True,
-        state_dict=state_dict,
-        is_moe=True,
-        layer_idx=ROUTED_EXPERT_LAYER_IDX,
-        bspm_dir=bspm_dir,
-    )
-    sender_core = r.ttnn_residual_mcast_src.memory_config().shard_spec.grid.bounding_box().end
-    mcast_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), sender_core)])
-    s = create_shared_expert_tensors(
-        device,
-        M,
-        K,
-        mcast_grid,
-        state_dict=state_dict,
-        is_moe=True,
-        layer_idx=ROUTED_EXPERT_LAYER_IDX,
-    )
-
-    # ── SDPA buffers (required by MoeOp.op for CB memory overlap) ──
-    kv_cache_shard_height = SDPA.KV_CACHE_SHARD_HEIGHT
-    kvpe_dim = SDPA.KVPE_DIM
-    num_mcast_cores = len(ttnn.corerange_to_cores(mcast_grid))
-    kv_cache_shard_spec = ttnn.ShardSpec(mcast_grid, (kv_cache_shard_height, kvpe_dim), ttnn.ShardOrientation.ROW_MAJOR)
-    sdpa_kv_cache_buffer = ttnn.from_torch(
-        torch.zeros((kv_cache_shard_height * num_mcast_cores, kvpe_dim), dtype=torch.bfloat16),
-        dtype=ttnn.bfloat8_b,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=ttnn.MemoryConfig(
-            ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, kv_cache_shard_spec
-        ),
-    )
-
-    device_grid_size = device.compute_with_storage_grid_size()
-    sdpa_out_interm_shard_height = SDPA.OUT_INTERM_SHARD_HEIGHT
-    sdpa_out_interm_shard_width = SDPA.OUT_INTERM_SHARD_WIDTH
-    full_device_grid = ttnn.CoreRangeSet(
-        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(device_grid_size.x - 1, device_grid_size.y - 1))}
-    )
-    num_full_cores = device_grid_size.x * device_grid_size.y
-    sdpa_out_interm_shard_spec = ttnn.ShardSpec(
-        full_device_grid,
-        (sdpa_out_interm_shard_height, sdpa_out_interm_shard_width),
-        ttnn.ShardOrientation.ROW_MAJOR,
-    )
-    sdpa_out_interm_buffer = ttnn.from_torch(
-        torch.zeros((sdpa_out_interm_shard_height * num_full_cores, sdpa_out_interm_shard_width), dtype=torch.bfloat16),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=ttnn.MemoryConfig(
-            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-            ttnn.BufferType.L1,
-            sdpa_out_interm_shard_spec,
-        ),
-        tile=Tiles.TILE_8x32,
-    )
-
-    moe_semaphores = MoeOp.create_semaphores(device)
-    ttnn_result_scores, ttnn_result_indices, ttnn_result_final = MoeOp.op(
-        r.ttnn_residual_mcast_src,
-        r.ttnn_gate_mm_weights,
-        r.ttnn_gate_bias,
-        r.ttnn_gate_indices,
-        r.gate_output_scores_tensor,
-        r.gate_output_indices_tensor,
-        r.gate_proj_weights,
-        r.up_proj_weights,
-        r.down_proj_weights,
-        r.final_output_tensor,
-        r.ttnn_rmsnorm_gamma,
-        shared_gate_weights_overlapped=s.shared_gate_weights_overlapped,
-        shared_up_weights_overlapped=s.shared_up_weights_overlapped,
-        shared_down_weights_tensor=s.ttnn_down_weights,
-        shared_k_parallel=s.k_parallel,
-        shared_n_parallel=s.n_parallel,
-        use_hardcoded_expert_index=True,
-        sdpa_kv_cache_buffer=sdpa_kv_cache_buffer,
-        sdpa_out_interm_buffer=sdpa_out_interm_buffer,
-        num_iterations=1,
-        reconfig_moe_cbs=True,
-        semaphores=moe_semaphores,
-        noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC,
-    )
-    ttnn.synchronize_device(device)
-
-    output_final_torch = ttnn.to_torch(ttnn_result_final)
-    output_final_valid = extract_routed_expert_output(
-        output_final_torch,
-        r.num_gate_proj_cores,
-        r.final_output_width_per_core,
-        r.per_core_down_proj_N,
-    )
-
-    torch_expected_scores, torch_expected_indices, torch_expected_final = MoeOp.golden_single_device(
-        r.torch_input,
-        shared_gate_weights=s.torch_gate_weights,
-        shared_up_weights=s.torch_up_weights,
-        shared_down_weights=s.torch_down_weights,
-        gate_proj_weights_dict=r.expert_weights_dict,
-        up_proj_weights_dict=r.up_proj_weights_dict,
-        down_proj_weights_dict=r.down_proj_weights_dict,
-        rmsnorm_gamma=r.torch_rmsnorm_gamma,
-        rmsnorm_epsilon=1e-6,
-        routing_weights_tensor=r.torch_gate_mm_weights,
-        bias_tensor=r.torch_bias,
-        eps=r.gate_eps,
-        scaling_factor=r.gate_scaling_factor,
-        use_hardcoded_expert_index=True,
-    )
-
-    assert output_final_valid.abs().sum() > 0, "BSPM output is all zeros — kernel may not have run"
-
-    passing, pcc = comp_pcc(torch_expected_final, output_final_valid, 0.90)
-    logger.info(f"BSPM fused MoE PCC: {pcc} (threshold=0.90)")
-    assert passing, f"BSPM fused MoE PCC check failed (got {pcc}, expected >= 0.90)"
-
-    logger.info(f"BSPM fused MoE test PASSED! (PCC={pcc})")
