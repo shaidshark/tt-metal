@@ -10,8 +10,18 @@
 #include <tt-metalium/host_api.hpp>
 #include <tt-metalium/tt_metal.hpp>
 #include "tt_metal/test_utils/env_vars.hpp"
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <algorithm>
+
+#define SKIP_FOR_LLK_ASSERTS()                                                         \
+    do {                                                                               \
+        const char* llk_assert_ = std::getenv("TT_METAL_LLK_ASSERTS");                 \
+        if (llk_assert_ && std::strcmp(llk_assert_, "1") == 0) {                       \
+            GTEST_SKIP() << "Skip due to too large code size when assert is enabled."; \
+        }                                                                              \
+    } while (0)
 
 namespace tt::tt_metal {
 
