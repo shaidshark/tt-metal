@@ -1016,14 +1016,19 @@ class BlitzDecodeWeights:
         device_for_torch = self._device if move_to_device else None
 
         if device_for_torch is not None:
+            # Pass memory_config directly to avoid the interleaved→sharded step.
+            # This (1, N) row-major uint32 tensor has a page size equal to the full
+            # row (~17 MB), so interleaved_to_sharded would allocate CBs that far
+            # exceed the 1.5 MB L1 limit on BH.  uint32 has no bfloat4_b/bfloat8_b
+            # keyword-arg binding bug, so from_torch with memory_config works here.
             fused = ttnn.from_torch(
                 combined,
                 dtype=ttnn.uint32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=device_for_torch,
+                memory_config=mem_config,
                 mesh_mapper=mesh_mapper,
             )
-            fused = ttnn.to_memory_config(fused, mem_config)
         else:
             fused = ttnn.Tensor(combined.numpy(), ttnn.uint32, None, ttnn.ROW_MAJOR_LAYOUT)
 
