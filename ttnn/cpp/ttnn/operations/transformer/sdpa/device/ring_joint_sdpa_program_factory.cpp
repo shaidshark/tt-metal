@@ -820,8 +820,13 @@ RingJointSDPAProgramFactory::cached_program_t RingJointSDPAProgramFactory::creat
     // q_iter_local is inflated by prior-head work, causing deadlock).
     // Injector reselection for DRAM channel spreading is deferred to the
     // mcast eligibility pass below.
+    //
+    // Balanced mode chaining: enabled when all chain cores have EVEN q_chunk_count.
+    // Zigzag maps even positions to light Q, odd positions to heavy Q. When
+    // q_chunk_count is even, all cores have the same Q type at each q_iter_local,
+    // so they skip/process together and the chain stays synchronized.
     for (auto& segments : head_segments) {
-        if (segments.size() < 2 || args.is_balanced) {
+        if (segments.size() < 2) {
             continue;
         }
 
@@ -840,6 +845,28 @@ RingJointSDPAProgramFactory::cached_program_t RingJointSDPAProgramFactory::creat
 
         if (!chain_start_idx.has_value()) {
             continue;
+        }
+
+        // Balanced mode requires even q_chunk_count for parity synchronization.
+        // Zigzag maps even positions → light Q, odd positions → heavy Q.
+        // When q_chunk_count is even, all chain cores have the same Q type at
+        // each q_iter_local, so they skip/process together (synchronized).
+        // Odd q_chunk_count causes parity mismatch → some cores skip while
+        // others process → deadlock.
+        if (args.is_balanced) {
+            bool all_even_q_chunks = true;
+            for (std::size_t idx = chain_start_idx.value(); idx < segments.size(); ++idx) {
+                const auto& seg = segments.at(idx);
+                const auto& hw = core_work.at(seg.core_idx).head_work.at(seg.head_work_index);
+                if (hw.q_chunk_count % 2 != 0) {
+                    all_even_q_chunks = false;
+                    break;
+                }
+            }
+            if (!all_even_q_chunks) {
+                log_debug(tt::LogOp, "Balanced mode: chain disabled for head - odd q_chunk_count breaks parity sync");
+                continue;
+            }
         }
 
         const std::size_t start = chain_start_idx.value();
