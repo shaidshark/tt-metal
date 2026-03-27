@@ -1683,14 +1683,22 @@ class BlitzDecodeWeights:
             shard_spec = ttnn.ShardSpec(dram_grid, [K, per_core_N], ttnn.ShardOrientation.ROW_MAJOR)
             mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, shard_spec)
 
-            return ttnn.from_torch(
-                stacked.contiguous(),
-                dtype=ttnn.bfloat4_b,
-                layout=ttnn.TILE_LAYOUT,
-                device=device_for_torch,
-                memory_config=mem_config,
-                mesh_mapper=mesh_mapper,
-            )
+            if device_for_torch is not None:
+                t = ttnn.from_torch(
+                    stacked.contiguous(),
+                    dtype=ttnn.bfloat4_b,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=device_for_torch,
+                    mesh_mapper=mesh_mapper,
+                )
+                return ttnn.to_memory_config(t, mem_config)
+            else:
+                return ttnn.Tensor(
+                    stacked.contiguous().float().numpy(),
+                    ttnn.bfloat4_b,
+                    None,
+                    ttnn.TILE_LAYOUT,
+                )
 
         return upload(gate_experts), upload(up_experts), upload(down_experts)
 
