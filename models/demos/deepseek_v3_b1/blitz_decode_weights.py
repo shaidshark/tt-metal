@@ -820,12 +820,11 @@ class BlitzDecodeWeights:
             )
             fused = ttnn.to_memory_config(fused, mem_config)
         else:
-            # Host tensor: skip L1 sharded memory_config — sharding is applied at load time.
-            fused = ttnn.from_torch(
-                combined,
-                dtype=ttnn.bfloat8_b,
-                layout=ttnn.TILE_LAYOUT,
-            )
+            # from_torch is broken for bfloat8_b in this ttnn version (keyword-arg binding
+            # bug in the C++ BFP8 pre-conversion path). Use the ttnn.Tensor constructor
+            # directly with positional args to bypass it.
+            # Sharding is applied at load time; no memory_config needed for host tensors.
+            fused = ttnn.Tensor(combined, ttnn.bfloat8_b, None, ttnn.TILE_LAYOUT)
 
         # -- Build OverlappedTensor views --------------------------------
         tile = fused.get_tile()
@@ -1024,12 +1023,7 @@ class BlitzDecodeWeights:
             )
             fused = ttnn.to_memory_config(fused, mem_config)
         else:
-            # Host tensor: skip L1 sharded memory_config — sharding is applied at load time.
-            fused = ttnn.from_torch(
-                combined,
-                dtype=ttnn.uint32,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-            )
+            fused = ttnn.Tensor(combined, ttnn.uint32, None, ttnn.ROW_MAJOR_LAYOUT)
 
         # -- Build OverlappedTensor views --------------------------------
         tile_32x32 = (cfg.tile_h, cfg.tile_w)
@@ -1189,12 +1183,7 @@ class BlitzDecodeWeights:
             )
             fused = ttnn.to_memory_config(fused, mem_config)
         else:
-            # Host tensor: skip L1 sharded memory_config — sharding is applied at load time.
-            fused = ttnn.from_torch(
-                combined,
-                dtype=ttnn.bfloat8_b,
-                layout=ttnn.TILE_LAYOUT,
-            )
+            fused = ttnn.Tensor(combined, ttnn.bfloat8_b, None, ttnn.TILE_LAYOUT)
 
         # -- Build OverlappedTensor views --------------------------------
         tile = fused.get_tile()
@@ -1330,12 +1319,7 @@ class BlitzDecodeWeights:
             )
             fused = ttnn.to_memory_config(fused, gu_mem)
         else:
-            # Host tensor: skip L1 sharded memory_config — sharding is applied at load time.
-            fused = ttnn.from_torch(
-                gu_combined,
-                dtype=ttnn.bfloat4_b,
-                layout=ttnn.TILE_LAYOUT,
-            )
+            fused = ttnn.Tensor(gu_combined, ttnn.bfloat4_b, None, ttnn.TILE_LAYOUT)
 
         tile = fused.get_tile()
         ts = tuple(tile.tile_shape)
@@ -1405,13 +1389,7 @@ class BlitzDecodeWeights:
             )
             down_tensor = ttnn.to_memory_config(down_tensor, dp_mem)
         else:
-            # Host tensor: skip L1 sharded memory_config — sharding is applied at load time.
-            down_tensor = ttnn.from_torch(
-                dp_combined,
-                dtype=ttnn.bfloat4_b,
-                layout=ttnn.TILE_LAYOUT,
-                tile=ttnn.Tile([32, 32]),
-            )
+            down_tensor = ttnn.Tensor(dp_combined, ttnn.bfloat4_b, None, ttnn.TILE_LAYOUT, None, ttnn.Tile([32, 32]))
 
         return gate_ov, up_ov, down_tensor
 
