@@ -291,7 +291,6 @@ def test_dram_matmul_bspm_direct(device):
     n_padded = pad_to_dram_banks(N, tile_w, tile_w * num_banks)
     per_core_N = n_padded // num_banks
 
-    tiles_h, tiles_w = K // tile_w, n_padded // tile_w
     assignment = load_bspm_for_expert(
         str(bspm_path), expert_idx=0, proj_idx=0, tile_rows=K // tile_w, tile_cols=N // tile_w
     )
