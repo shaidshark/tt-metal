@@ -13,6 +13,7 @@
 #include <sstream>
 #include <string>
 #include <tt-metalium/distributed.hpp>
+#include <utility>
 #include <vector>
 
 #include "autograd/auto_context.hpp"
@@ -21,6 +22,7 @@
 #include "models/llama.hpp"
 #include "ops/losses.hpp"
 #include "optimizers/adamw.hpp"
+#include "utils/memory_utils.hpp"
 
 namespace {
 
@@ -46,6 +48,7 @@ struct ModelShape {
 
 struct RunResult {
     std::vector<double> step_times;
+    double dram_peak_mb = 0.0;
 };
 
 class ScopedPolyNormBackwardModeEnv {
@@ -56,7 +59,11 @@ public:
         if (previous != nullptr) {
             previous_value_ = std::string(previous);
         }
-        setenv(kEnvName, mode, /*overwrite=*/1);
+        if (mode == nullptr) {
+            unsetenv(kEnvName);
+        } else {
+            setenv(kEnvName, mode, /*overwrite=*/1);
+        }
     }
 
     ~ScopedPolyNormBackwardModeEnv() {
@@ -134,11 +141,16 @@ std::vector<uint32_t> make_random_tokens(size_t count, uint32_t vocab_size, uint
     return values;
 }
 
-RunResult run_single(const ModelShape& shape, const SweepConfig& cfg, uint32_t batch_size, bool use_fused_backward) {
+RunResult run_single_mode(
+    const ModelShape& shape,
+    const SweepConfig& cfg,
+    uint32_t batch_size,
+    const char* mode,
+    const tt::tt_metal::distributed::MeshShape& mesh) {
+    ttml::autograd::ctx().open_device(mesh);
     auto* const device = &ttml::autograd::ctx().get_device();
     device->clear_program_cache();
-
-    ScopedPolyNormBackwardModeEnv mode_guard(use_fused_backward ? "fused_partials" : "two_kernel");
+    ScopedPolyNormBackwardModeEnv mode_guard(mode);
 
     const uint32_t num_blocks = (cfg.stacked_blocks == 0U) ? shape.num_blocks : cfg.stacked_blocks;
     constexpr uint32_t kSyntheticVocabSize = 96U;
@@ -207,37 +219,43 @@ RunResult run_single(const ModelShape& shape, const SweepConfig& cfg, uint32_t b
         }
     }
 
+    {
+        auto memory_guard = ttml::utils::MemoryUsageTracker::begin_capture();
+        (void)run_step();
+        ttml::utils::MemoryUsageTracker::snapshot("STEP_CAPTURE");
+        const auto dram_usage = ttml::utils::MemoryUsageTracker::get_dram_usage("STEP_CAPTURE");
+        constexpr double kBytesPerMb = 1024.0 * 1024.0;
+        result.dram_peak_mb = static_cast<double>(dram_usage.peak) / kBytesPerMb;
+    }
+
     optimizer.reset();
     model.reset();
     ttml::autograd::ctx().reset_graph();
     tt::tt_metal::distributed::Synchronize(device, std::nullopt);
+    ttml::autograd::ctx().close_device();
 
     return result;
 }
 
 struct RowSummary {
+    std::string model;
     uint32_t batch = 0;
-    double baseline_total_ms = 0.0;
-    double fused_total_ms = 0.0;
-    double total_pct = 0.0;
+    double fused_time_pct = 0.0;
+    double fused_dram_pct = 0.0;
 };
 
-void print_model_table(const ModelShape& model, const std::vector<RowSummary>& rows) {
+void print_table(const std::vector<RowSummary>& rows) {
     fmt::print("\n");
-    fmt::print(
-        "Model: {} (blocks={}, D={}, H={})\n", model.name, model.num_blocks, model.embedding_dim, model.hidden_dim);
-    fmt::print("+-------+--------------+--------------+-----------+\n");
-    fmt::print("| Batch | Baseline ms  | Fused ms     | Delta %   |\n");
-    fmt::print("+-------+--------------+--------------+-----------+\n");
+    fmt::print("| Model      | Batch | Time Δ (one-kernel) | DRAM Δ (one-kernel) |\n");
+    fmt::print("|------------|-------|---------------------|---------------------|\n");
     for (const auto& row : rows) {
         fmt::print(
-            "| {:>5} | {:>12.1f} | {:>12.1f} | {:>+9.2f} |\n",
+            "| {:<10} | {:>5} | {:>+19.2f}% | {:>+19.2f}% |\n",
+            row.model,
             row.batch,
-            row.baseline_total_ms,
-            row.fused_total_ms,
-            row.total_pct);
+            row.fused_time_pct,
+            row.fused_dram_pct);
     }
-    fmt::print("+-------+--------------+--------------+-----------+\n");
 }
 
 }  // namespace
@@ -269,9 +287,8 @@ int main() {
         const auto& models = all_models();
 
         const tt::tt_metal::distributed::MeshShape mesh(1, 1);
-        ttml::autograd::ctx().open_device(mesh);
 
-        fmt::print("PolyNorm model-level benchmark (two-kernel backward vs fused-partials backward)\n");
+        fmt::print("PolyNorm model-level benchmark (composite vs one-kernel fused backward)\n");
         fmt::print(
             "preset models=nanollama3,tinyllama,llama1b batches=4,16,32,64 warmup={} measure={} seq_len={} "
             "stacked_blocks={} runner=Default\n",
@@ -282,32 +299,29 @@ int main() {
                                              : std::to_string(sweep_cfg.stacked_blocks));
         fmt::print(
             "Runs full training-like step: Llama forward + CE loss + backward + AdamW step.\n"
-            "Switches PolyNorm backward via TTML_POLYNORM_BW_MODE={{two_kernel,fused_partials}}.\n");
+            "Baseline is composite backward (TTML_POLYNORM_BW_MODE unset).\n");
 
+        std::vector<RowSummary> all_rows;
         for (const auto& model : models) {
             if (!model_is_enabled(sweep_cfg, model.name)) {
                 continue;
             }
 
-            std::vector<RowSummary> rows;
-            rows.reserve(sweep_cfg.batch_sizes.size());
             for (const auto batch_size : sweep_cfg.batch_sizes) {
-                const auto baseline = run_single(model, sweep_cfg, batch_size, /*use_fused_backward=*/false);
-                const auto fused = run_single(model, sweep_cfg, batch_size, /*use_fused_backward=*/true);
+                const auto composite = run_single_mode(model, sweep_cfg, batch_size, /*mode=*/nullptr, mesh);
+                const auto fused = run_single_mode(model, sweep_cfg, batch_size, /*mode=*/"fused_partials", mesh);
 
-                const double b_total = avg(baseline.step_times);
+                const double b_total = avg(composite.step_times);
                 const double f_total = avg(fused.step_times);
-                rows.push_back(RowSummary{
+                all_rows.push_back(RowSummary{
+                    .model = model.name,
                     .batch = batch_size,
-                    .baseline_total_ms = b_total,
-                    .fused_total_ms = f_total,
-                    .total_pct = pct(f_total, b_total),
+                    .fused_time_pct = pct(f_total, b_total),
+                    .fused_dram_pct = pct(fused.dram_peak_mb, composite.dram_peak_mb),
                 });
             }
-            print_model_table(model, rows);
         }
-
-        ttml::autograd::ctx().close_device();
+        print_table(all_rows);
         return 0;
     } catch (const std::exception& e) {
         fmt::print(stderr, "polynorm_fusion_benchmark failed: {}\n", e.what());

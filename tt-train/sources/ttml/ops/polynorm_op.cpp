@@ -36,7 +36,6 @@ constexpr PolyNorm3ForwardVariant kPolyNorm3ForwardVariant = PolyNorm3ForwardVar
 
 enum class PolyNorm3BackwardVariant : uint8_t {
     Composite,
-    TwoKernel,
     FusedPartials,
 };
 
@@ -47,9 +46,6 @@ PolyNorm3BackwardVariant get_polynorm3_backward_variant() {
     }
 
     const std::string_view mode_sv(mode);
-    if (mode_sv == "two_kernel") {
-        return PolyNorm3BackwardVariant::TwoKernel;
-    }
     if (mode_sv == "fused_partials") {
         return PolyNorm3BackwardVariant::FusedPartials;
     }
@@ -220,12 +216,8 @@ autograd::TensorPtr polynorm3_impl(
             const float w1_value = weight_host[1U];
             const float w2_value = weight_host[2U];
             std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> backward_outputs;
-            if (backward_variant == PolyNorm3BackwardVariant::FusedPartials) {
-                backward_outputs =
-                    metal::polynorm_bw_full_fused_partials(x, dL_dout, w0_value, w1_value, w2_value, epsilon);
-            } else {
-                backward_outputs = metal::polynorm_bw_full(x, dL_dout, w0_value, w1_value, w2_value, epsilon);
-            }
+            backward_outputs =
+                metal::polynorm_bw_full_fused_partials(x, dL_dout, w0_value, w1_value, w2_value, epsilon);
             tensor->add_grad(std::get<0>(backward_outputs));
             weight->add_grad(std::get<1>(backward_outputs));
             bias->add_grad(std::get<2>(backward_outputs));

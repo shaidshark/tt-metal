@@ -213,6 +213,38 @@ PolyNormCaseData make_case_data(const std::vector<uint32_t>& input_shape) {
     return data;
 }
 
+enum class BackwardKernelVariant {
+    FusedPartials,
+};
+
+std::string backward_variant_name(BackwardKernelVariant variant) {
+    if (variant == BackwardKernelVariant::FusedPartials) {
+        return "fused_partials";
+    }
+    return "fused_partials";
+}
+
+std::tuple<xt::xarray<float>, xt::xarray<float>, xt::xarray<float>> run_backward_kernel_variant(
+    BackwardKernelVariant variant,
+    const xt::xarray<float>& input,
+    const xt::xarray<float>& dL_dout,
+    const xt::xarray<float>& weight,
+    float epsilon,
+    ttnn::distributed::MeshDevice* device) {
+    const float w0 = weight(0, 0, 0, 0);
+    const float w1 = weight(0, 0, 0, 1);
+    const float w2 = weight(0, 0, 0, 2);
+
+    const auto input_tensor = ttml::core::from_xtensor(input, device);
+    const auto dL_dout_tensor = ttml::core::from_xtensor(dL_dout, device);
+
+    std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> outputs;
+    outputs = ttml::metal::polynorm_bw_full_fused_partials(input_tensor, dL_dout_tensor, w0, w1, w2, epsilon);
+    auto grad_x = ttml::core::to_xtensor(std::get<0>(outputs));
+    auto grad_w = ttml::core::to_xtensor(std::get<1>(outputs));
+    auto grad_b = ttml::core::to_xtensor(std::get<2>(outputs));
+    return {std::move(grad_x), std::move(grad_w), std::move(grad_b)};
+}
 void expect_allclose_with_metrics(
     const xt::xarray<float>& out_tt,
     const xt::xarray<float>& out_ref,
@@ -261,12 +293,27 @@ void CompareKernelVsReferenceWithShape(const std::vector<uint32_t>& shape, float
     EXPECT_EQ(grad_w.shape(), data.weight.shape());
     EXPECT_EQ(grad_b.shape(), data.bias.shape());
 
-    EXPECT_TRUE(xt::all(xt::isfinite(grad_x)));
-    EXPECT_TRUE(xt::all(xt::isfinite(grad_w)));
-    EXPECT_TRUE(xt::all(xt::isfinite(grad_b)));
-    expect_allclose_with_metrics(grad_x, grad_x_ref, kBackwardRtol, kBackwardAtol, "backward_grad_x_vs_xt_reference");
-    expect_allclose_with_metrics(grad_w, grad_w_ref, kBackwardRtol, kBackwardAtol, "backward_grad_w_vs_xt_reference");
-    expect_allclose_with_metrics(grad_b, grad_b_ref, kBackwardRtol, kBackwardAtol, "backward_grad_b_vs_xt_reference");
+    autograd::ctx().reset_graph();
+
+    for (const auto variant : {BackwardKernelVariant::FusedPartials}) {
+        const auto [grad_x, grad_w, grad_b] =
+            run_backward_kernel_variant(variant, data.input, dL_dout, data.weight, epsilon, device);
+        const auto variant_name = backward_variant_name(variant);
+
+        EXPECT_EQ(grad_x.shape(), data.input.shape());
+        EXPECT_EQ(grad_w.shape(), data.weight.shape());
+        EXPECT_EQ(grad_b.shape(), data.bias.shape());
+
+        EXPECT_TRUE(xt::all(xt::isfinite(grad_x))) << variant_name << " grad_x has non-finite values";
+        EXPECT_TRUE(xt::all(xt::isfinite(grad_w))) << variant_name << " grad_w has non-finite values";
+        EXPECT_TRUE(xt::all(xt::isfinite(grad_b))) << variant_name << " grad_b has non-finite values";
+        expect_allclose_with_metrics(
+            grad_x, grad_x_ref, kBackwardRtol, kBackwardAtol, variant_name + "_backward_grad_x_vs_xt_reference");
+        expect_allclose_with_metrics(
+            grad_w, grad_w_ref, kBackwardRtol, kBackwardAtol, variant_name + "_backward_grad_w_vs_xt_reference");
+        expect_allclose_with_metrics(
+            grad_b, grad_b_ref, kBackwardRtol, kBackwardAtol, variant_name + "_backward_grad_b_vs_xt_reference");
+    }
 
     autograd::ctx().reset_graph();
 }
