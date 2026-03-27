@@ -809,7 +809,7 @@ class BlitzDecodeWeights:
         device_for_torch = self._device if move_to_device else None
 
         if device_for_torch is not None:
-            # from_torch with L1 WIDTH_SHARDED + device + mesh_mapper fails in one step;
+            # from_torch with device + mesh_mapper fails for bfloat8_b in this ttnn version;
             # encode to DRAM first, then reshard to L1.
             fused = ttnn.from_torch(
                 combined,
@@ -820,13 +820,11 @@ class BlitzDecodeWeights:
             )
             fused = ttnn.to_memory_config(fused, mem_config)
         else:
+            # Host tensor: skip L1 sharded memory_config — sharding is applied at load time.
             fused = ttnn.from_torch(
                 combined,
                 dtype=ttnn.bfloat8_b,
                 layout=ttnn.TILE_LAYOUT,
-                device=device_for_torch,
-                memory_config=mem_config,
-                mesh_mapper=mesh_mapper,
             )
 
         # -- Build OverlappedTensor views --------------------------------
@@ -1026,13 +1024,11 @@ class BlitzDecodeWeights:
             )
             fused = ttnn.to_memory_config(fused, mem_config)
         else:
+            # Host tensor: skip L1 sharded memory_config — sharding is applied at load time.
             fused = ttnn.from_torch(
                 combined,
                 dtype=ttnn.uint32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=device_for_torch,
-                memory_config=mem_config,
-                mesh_mapper=mesh_mapper,
             )
 
         # -- Build OverlappedTensor views --------------------------------
@@ -1193,13 +1189,11 @@ class BlitzDecodeWeights:
             )
             fused = ttnn.to_memory_config(fused, mem_config)
         else:
+            # Host tensor: skip L1 sharded memory_config — sharding is applied at load time.
             fused = ttnn.from_torch(
                 combined,
                 dtype=ttnn.bfloat8_b,
                 layout=ttnn.TILE_LAYOUT,
-                device=device_for_torch,
-                memory_config=mem_config,
-                mesh_mapper=mesh_mapper,
             )
 
         # -- Build OverlappedTensor views --------------------------------
@@ -1336,13 +1330,11 @@ class BlitzDecodeWeights:
             )
             fused = ttnn.to_memory_config(fused, gu_mem)
         else:
+            # Host tensor: skip L1 sharded memory_config — sharding is applied at load time.
             fused = ttnn.from_torch(
                 gu_combined,
                 dtype=ttnn.bfloat4_b,
                 layout=ttnn.TILE_LAYOUT,
-                device=device_gu,
-                memory_config=gu_mem,
-                mesh_mapper=gu_mapper,
             )
 
         tile = fused.get_tile()
@@ -1413,14 +1405,12 @@ class BlitzDecodeWeights:
             )
             down_tensor = ttnn.to_memory_config(down_tensor, dp_mem)
         else:
+            # Host tensor: skip L1 sharded memory_config — sharding is applied at load time.
             down_tensor = ttnn.from_torch(
                 dp_combined,
                 dtype=ttnn.bfloat4_b,
                 layout=ttnn.TILE_LAYOUT,
-                device=device_dp,
-                memory_config=dp_mem,
                 tile=ttnn.Tile([32, 32]),
-                mesh_mapper=dp_mapper,
             )
 
         return gate_ov, up_ov, down_tensor
