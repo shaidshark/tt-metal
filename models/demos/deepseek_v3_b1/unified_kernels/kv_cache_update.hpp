@@ -156,14 +156,18 @@ struct KVCacheUpdate {
                 uint32_t num_bytes_per_core = IsRopeCore ? 64 : 1024;
 
                 // 1. Wait for TRISC to finish untilize into kv_cache_intermed_cb
-                cb_wait_front(kv_cache_intermed_cb, kv_cache_num_tiles);
+                {
+                    DeviceZoneScopedN("WAIT_UNTILIZE");
+                    cb_wait_front(kv_cache_intermed_cb, kv_cache_num_tiles);
 
-                // 2. Wait for new cache data and update into kv_cache_intermed_cb
-                cb_wait_front(new_cache_cb, 1);
+                    // 2. Wait for new cache data and update into kv_cache_intermed_cb
+                    cb_wait_front(new_cache_cb, 1);
+                }
 
                 uint32_t write_addr = get_read_ptr(kv_cache_intermed_cb) + offset_in_page * num_bytes_per_core;
                 uint32_t new_cache_addr = get_read_ptr(new_cache_cb);
                 {
+                    DeviceZoneScopedN("L1_UPDATE");
                     uint32_t words_per_face = (num_bytes_per_core >> 2);
                     volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(new_cache_addr);
                     volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(write_addr);
@@ -175,15 +179,21 @@ struct KVCacheUpdate {
                 cb_push_back(kv_cache_intermed_cb, 1);
 
                 // 3. Wait for TRISC to finish tilize into kv_cache_output_cb and write out to DRAM
-                cb_wait_front(kv_cache_output_cb, kv_cache_num_tiles);
-
-                uint32_t cb_addr = get_read_ptr(kv_cache_output_cb);
-                for (uint32_t i = 0; i < kv_cache_num_tiles; i++) {
-                    noc_async_write_page(kv_cache_page_id_start + i, kv_tensor_accessor, cb_addr);
-                    cb_addr += kv_tensor_accessor.get_aligned_page_size();
+                {
+                    DeviceZoneScopedN("WAIT_TILIZE");
+                    cb_wait_front(kv_cache_output_cb, kv_cache_num_tiles);
                 }
-                noc_async_write_barrier();
-                cb_pop_front(kv_cache_output_cb, kv_cache_num_tiles);
+
+                {
+                    DeviceZoneScopedN("WRITE_TO_DRAM");
+                    uint32_t cb_addr = get_read_ptr(kv_cache_output_cb);
+                    for (uint32_t i = 0; i < kv_cache_num_tiles; i++) {
+                        noc_async_write_page(kv_cache_page_id_start + i, kv_tensor_accessor, cb_addr);
+                        cb_addr += kv_tensor_accessor.get_aligned_page_size();
+                    }
+                    noc_async_write_barrier();
+                    cb_pop_front(kv_cache_output_cb, kv_cache_num_tiles);
+                }
 #endif
             }
 #elif defined(COMPILE_FOR_TRISC)
