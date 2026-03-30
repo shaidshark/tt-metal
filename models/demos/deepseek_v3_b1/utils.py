@@ -6,6 +6,13 @@ import struct
 
 import ttnn
 
+# NOC virtual channel constants (from hw/inc/internal/dataflow/dataflow_api_common.h)
+# ARCH_QUASAR (Quasar): NOC_MULTICAST_WRITE_VC=8, NOC_DISPATCH_MULTICAST_WRITE_VC=9
+# Other (Wormhole/Blackhole): NOC_MULTICAST_WRITE_VC=4, NOC_DISPATCH_MULTICAST_WRITE_VC=5
+_arch = ttnn.get_arch_name()
+NOC_MULTICAST_WRITE_VC = 8 if _arch == "quasar" else 4
+NOC_DISPATCH_MULTICAST_WRITE_VC = 9 if _arch == "quasar" else 5
+
 
 def float_to_bfloat16_packed(value):
     """Convert float to packed bfloat16 (two copies in uint32)"""

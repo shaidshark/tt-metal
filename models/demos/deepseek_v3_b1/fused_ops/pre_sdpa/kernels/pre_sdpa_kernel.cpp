@@ -285,6 +285,7 @@ if constexpr (!Core::skip_ccl) {
         .full_grid_mcast_num_dests = get_named_compile_time_arg_val("full_grid_mcast_num_dests"),
         .kv_cache_cur_pos_ready_semaphore_addr =
             get_named_compile_time_arg_val("kv_cache_cur_pos_ready_semaphore_addr"),
+        .mcast_kv_cache_ready_vc = get_named_compile_time_arg_val("mcast_kv_cache_ready_vc"),
     };
 
     deepseek_b1_ops::FlashMLADecode::WriterArgs flash_mla_args;

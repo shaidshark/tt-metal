@@ -9,10 +9,12 @@ Runs on a grid with nope cores (kv_rmsnorm) and rope cores (krope). Uses kv_cach
 """
 
 import ttnn
+from models.common.utility_functions import is_slow_dispatch
 from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (
     UnifiedCompileTimeCoreDescriptor,
     UnifiedKernelDescriptor,
 )
+from models.demos.deepseek_v3_b1.utils import NOC_DISPATCH_MULTICAST_WRITE_VC, NOC_MULTICAST_WRITE_VC
 
 # CB indices used by the kernel (must match named compile-time args)
 KV_CACHE_INPUT_CB = 31
@@ -87,6 +89,10 @@ class KVCacheUpdate:
             ("full_grid_mcast_end_y", full_grid_mcast_end_core.y),
             ("full_grid_mcast_num_dests", full_grid_mcast_num_dests - 1),
             ("kv_cache_cur_pos_ready_semaphore_id", 0),
+            (
+                "mcast_kv_cache_ready_vc",
+                NOC_DISPATCH_MULTICAST_WRITE_VC if is_slow_dispatch() else NOC_MULTICAST_WRITE_VC,
+            ),
         ]
         brisc_named = [
             ("kv_cache_input_cb", KV_CACHE_INPUT_CB),

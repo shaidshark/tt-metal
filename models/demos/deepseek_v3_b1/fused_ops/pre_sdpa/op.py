@@ -7,6 +7,7 @@ import math
 import torch
 
 import ttnn
+from models.common.utility_functions import is_slow_dispatch
 from models.demos.deepseek_v3_b1.circular_buffer_utils import cb_descriptor_from_overlapped_tensor
 from models.demos.deepseek_v3_b1.micro_ops.ccl_broadcast.op import DeepseekMinimalBroadcast
 from models.demos.deepseek_v3_b1.micro_ops.flash_mla.op import (
@@ -20,7 +21,14 @@ from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (
     UnifiedCompileTimeCoreDescriptor,
     UnifiedKernelDescriptor,
 )
-from models.demos.deepseek_v3_b1.utils import float_to_uint32, merge_per_core_runtime_args
+from models.demos.deepseek_v3_b1.utils import (
+    NOC_DISPATCH_MULTICAST_WRITE_VC,
+    NOC_MULTICAST_WRITE_VC,
+    float_to_uint32,
+    merge_per_core_runtime_args,
+)
+
+# NOC virtual channel constants (must match hw/inc/internal/dataflow/dataflow_api_common.h)
 
 
 class PreSDPA:
@@ -1087,6 +1095,10 @@ class PreSDPA:
             ("full_grid_mcast_end_y", mcast_dest_noc_end_core.y),
             ("full_grid_mcast_num_dests", mcast_num_cores - 1),
             ("kv_cache_cur_pos_ready_semaphore_addr", mla_kv_cache_cur_pos_ready_semaphore_addr),
+            (
+                "mcast_kv_cache_ready_vc",
+                NOC_DISPATCH_MULTICAST_WRITE_VC if is_slow_dispatch() else NOC_MULTICAST_WRITE_VC,
+            ),
         ]
         kv_cache_brisc_named_compile_time_args = [
             ("kv_cache_input_cb", kv_cache_input_cb),

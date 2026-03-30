@@ -64,6 +64,7 @@ struct KVCacheUpdate {
         uint32_t full_grid_mcast_end_y;
         uint32_t full_grid_mcast_num_dests;
         uint32_t kv_cache_cur_pos_ready_semaphore_addr;
+        uint32_t mcast_kv_cache_ready_vc;
     };
     struct ReaderArgs {
         uint32_t kv_cache_buffer_base_addr;
@@ -105,7 +106,8 @@ struct KVCacheUpdate {
                     args.full_grid_mcast_end_x,
                     args.full_grid_mcast_end_y,
                     args.kv_cache_cur_pos_ready_semaphore_addr);
-                noc_semaphore_inc_multicast(sem_noc_addr, 1, args.full_grid_mcast_num_dests, MCAST_NOC);
+                noc_semaphore_inc_multicast(
+                    sem_noc_addr, 1, args.full_grid_mcast_num_dests, MCAST_NOC, args.mcast_kv_cache_ready_vc);
                 volatile tt_l1_ptr uint32_t* sem_addr =
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.kv_cache_cur_pos_ready_semaphore_addr);
                 __atomic_fetch_add(&sem_addr[0], 1, __ATOMIC_RELAXED);

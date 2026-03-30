@@ -42,6 +42,7 @@ void kernel_main() {
         .full_grid_mcast_num_dests = get_named_compile_time_arg_val("full_grid_mcast_num_dests"),
         .kv_cache_cur_pos_ready_semaphore_addr =
             get_semaphore(get_named_compile_time_arg_val("kv_cache_cur_pos_ready_semaphore_id")),
+        .mcast_kv_cache_ready_vc = get_named_compile_time_arg_val("mcast_kv_cache_ready_vc"),
     };
 #elif defined(COMPILE_FOR_BRISC)
     deepseek_b1_ops::KVCacheUpdate::ReaderArgs args{
