@@ -597,17 +597,15 @@ def test_dram_matmul_bspm_fallback(device):
 
 
 def test_dram_matmul_bspm_multi_expert(device):
-    """3 experts via BlitzDecodeWeights — validates DRAM contiguity for kernel indexing.
+    """3 experts via BlitzDecodeWeights — validates per-expert offset table (F1a).
 
-    DRAMStreamingMatmulCompressed indexes experts as base_addr + expert_idx * stride_bytes.
-    All experts of the same projection must be allocated contiguously in DRAM with a
-    constant stride. This test allocates 3 BSPM-compressed experts and checks:
+    F1a replaces the old fixed-stride expert addressing with a per-expert byte offset
+    table stored on BlitzDecodeWeights.expert_byte_offsets. This test allocates 3
+    BSPM-compressed experts and checks:
       1. All experts are CompressedTensors with the expected mixed-precision tile distribution.
       2. Expert data tensors are allocated at monotonically increasing addresses.
-      3. The stride between consecutive expert data buffers is constant (required by kernel).
-
-    A non-constant stride indicates different BSPM-compressed expert sizes, which would
-    break the kernel's fixed-stride expert indexing.
+      3. The offset table has the right shape, starts at 0, and is monotonically increasing.
+      4. Offset table values match the actual DRAM address differences between experts.
 
     Requires BSPM_DIR env var.
     """
@@ -654,29 +652,30 @@ def test_dram_matmul_bspm_multi_expert(device):
         assert low_p > 0, f"gate_list[{i}]: no bfp2/bfp0 tiles at 3.5 b/e"
         logger.info(f"gate_list[{i}] tile counts: {counts}")
 
-    # Check DRAM contiguity: addresses must increase by a constant stride
+    # Check DRAM addresses are monotonically increasing (experts do not overlap)
     gate_addrs = [gate_list[i].get_data_l1_address() for i in range(num_experts)]
-    strides = [gate_addrs[i + 1] - gate_addrs[i] for i in range(num_experts - 1)]
     logger.info(f"Gate expert DRAM addresses: {gate_addrs}")
-    logger.info(f"Gate expert DRAM strides: {strides}")
+    for i in range(num_experts - 1):
+        assert gate_addrs[i + 1] > gate_addrs[i], f"Expert addresses not increasing at i={i}"
 
-    assert strides[0] > 0, "Expert addresses not increasing — experts may overlap"
+    # Validate per-expert byte offset table (F1a)
+    offsets = bdw.expert_byte_offsets.get((layer_idx, 0))  # proj_idx=0 is gate
+    assert offsets is not None, "expert_byte_offsets not populated for (layer_idx=4, proj_idx=0)"
+    assert offsets.shape == (num_experts,), f"Offset table shape {offsets.shape} != ({num_experts},)"
+    assert offsets[0] == 0, f"offsets[0] must be 0, got {offsets[0]}"
+    assert all(
+        offsets[i + 1] > offsets[i] for i in range(num_experts - 1)
+    ), f"Offset table not monotonically increasing: {offsets.tolist()}"
+    logger.info(f"Gate expert byte offsets: {offsets.tolist()}")
 
-    # Known bug: different BSPM experts have different bfp2/bfp0 tile counts,
-    # producing different CompressedTensor data sizes and non-constant DRAM strides.
-    # DRAMStreamingMatmul indexes experts as base_addr + i * stride_bytes, so a
-    # variable stride will send the kernel to the wrong expert address.
-    # Fix: pad all expert data tensors to the same maximum size when allocating.
-    import pytest
-
-    constant_stride = all(s == strides[0] for s in strides)
-    if not constant_stride:
-        pytest.xfail(
-            f"Non-constant DRAM stride between BSPM experts: strides={strides}. "
-            "Variable-size CompressedTensors break kernel's fixed-stride expert indexing. "
-            "Needs fix: pad experts to uniform size in BlitzDecodeWeights.upload()."
+    # Offset table must match actual DRAM address differences
+    for i in range(num_experts - 1):
+        expected_delta = int(offsets[i + 1]) - int(offsets[i])
+        actual_delta = gate_addrs[i + 1] - gate_addrs[i]
+        assert expected_delta == actual_delta, (
+            f"Offset table mismatch at i={i}: expected delta {expected_delta}, " f"actual DRAM delta {actual_delta}"
         )
-    logger.info(f"Gate expert DRAM stride: {strides[0]} bytes — contiguity OK")
+    logger.info("Offset table matches DRAM addresses — F1a validated")
 
 
 def test_dram_matmul_bspm_cache_roundtrip(device, tmp_path):

@@ -1594,6 +1594,11 @@ def save_routed_expert_weights(
                         expert_dir / f"{proj_name}_assignment.npy",
                         proj_tensor.get_assignment().astype(np.int8),
                     )
+                    # Save aligned shard size (bytes) for offset table reconstruction at load time.
+                    np.save(
+                        expert_dir / f"{proj_name}_shard_bytes.npy",
+                        np.array([proj_tensor.max_shard_size], dtype=np.uint64),
+                    )
                 else:
                     ttnn.dump_tensor(expert_dir / f"{proj_name}.tensorbin", proj_tensor)
         logger.info("  saved {} routed experts in {:.3f}s", num_experts, time.perf_counter() - t0)

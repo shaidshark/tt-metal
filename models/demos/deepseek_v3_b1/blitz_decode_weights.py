@@ -672,6 +672,10 @@ class BlitzDecodeWeights:
         self._bspm_model_name = bspm_model_name
         self._bspm_variant = bspm_variant
         self._bspm_budget = bspm_budget
+        # Per-expert byte offset tables keyed by (layer_idx, proj_idx).
+        # offsets[i] = byte distance from expert-0 data start to expert-i data start.
+        # Populated by get_tt_moe_routed_expert_weights() for kernel use (F1b).
+        self._bspm_expert_offsets: dict[tuple[int, int], np.ndarray] = {}
 
         num_devices = device.get_num_devices()
         if num_devices == 1:
@@ -685,6 +689,16 @@ class BlitzDecodeWeights:
             ), f"Only single-device or 4x2 mesh supported, got {mesh_shape[0]}x{mesh_shape[1]}"
             self.mla_tp = 2
             self.moe_tp = 8
+
+    @property
+    def expert_byte_offsets(self) -> dict[tuple[int, int], np.ndarray]:
+        """Per-expert byte offset tables keyed by (layer_idx, proj_idx).
+
+        offsets[i] = byte distance from expert-0 data start to expert-i data start.
+        Populated after get_tt_moe_routed_expert_weights() is called with BSPM enabled.
+        Used by the kernel (F1b) to address experts without fixed-stride assumption.
+        """
+        return self._bspm_expert_offsets
 
     # ------------------------------------------------------------------
     # MLA weight loading
@@ -1494,26 +1508,6 @@ class BlitzDecodeWeights:
             shard_spec = ttnn.ShardSpec(dram_grid, [K, per_core_N], ttnn.ShardOrientation.ROW_MAJOR)
             mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, shard_spec)
 
-            # For BSPM multi-expert: pre-compute the maximum shard size across all experts
-            # so all CompressedTensors get padded to a uniform size. DRAMStreamingMatmul
-            # indexes experts as base_addr + expert_idx * stride_bytes — a non-constant
-            # stride (caused by different bfp2/bfp0 tile counts per expert) would send the
-            # kernel to wrong addresses.
-            bspm_min_shard_bytes = 0
-            if use_bspm and proj_idx is not None and num_experts > 1:
-                tiles_h = K // tile_w
-                tiles_w_count = N_padded // tile_w
-                all_assignments = [
-                    bspm_data["codes"][i, proj_idx].reshape(tiles_h, tiles_w_count) for i in range(num_experts)
-                ]
-                bspm_min_shard_bytes = BlitzDecodeWeights._compute_bspm_max_shard_bytes(
-                    all_assignments, K, N_padded, num_banks
-                )
-                logger.debug(
-                    f"  proj_idx={proj_idx}: uniform DRAM shard size = {bspm_min_shard_bytes} B "
-                    f"across {num_experts} experts"
-                )
-
             tensors = []
             for i in range(num_experts):
                 w = expert_weights[i]
@@ -1534,13 +1528,13 @@ class BlitzDecodeWeights:
                     # Permute assignment to match shuffled tile order
                     assignment = BlitzDecodeWeights._shuffle_dram_assignment(assignment, num_banks)
 
-                    # Create CompressedTensor with BSPM assignment, padded to uniform shard size
+                    # Create CompressedTensor with BSPM assignment at natural shard size.
+                    # Experts will have variable sizes; use bspm_offsets for kernel addressing.
                     ct = CompressedTensor.from_bspm(
                         w_shuffled.float(),
                         assignment,
                         device=device_for_torch,
                         memory_config=mem_config,
-                        min_shard_bytes=bspm_min_shard_bytes,
                     )
                     tensors.append(ct)  # Keep full CompressedTensor for assignment round-trip
                 else:
@@ -1565,6 +1559,16 @@ class BlitzDecodeWeights:
                 if (i + 1) % 32 == 0:
                     compression_type = "compressed" if use_bspm else "bfloat4_b"
                     logger.info(f"  Uploaded {i + 1}/{num_experts} experts ({compression_type})")
+
+            # Build per-expert byte offset table from actual DRAM buffer addresses (F1b).
+            # Analytical offsets from _compute_bspm_offsets may not match the allocator's
+            # internal padding; use real addresses as ground truth.
+            if use_bspm and proj_idx is not None and all(isinstance(t, CompressedTensor) for t in tensors):
+                base_addr = tensors[0].data.buffer_address()
+                self._bspm_expert_offsets[(layer_idx, proj_idx)] = np.array(
+                    [t.data.buffer_address() - base_addr for t in tensors], dtype=np.uint64
+                )
+
             return tensors
 
         # Upload with projection indices for BSPM lookup (0=gate, 1=up, 2=down)
@@ -1808,17 +1812,18 @@ class BlitzDecodeWeights:
         return result
 
     @staticmethod
-    def _compute_bspm_max_shard_bytes(
+    def _compute_bspm_offsets(
         assignments: list[np.ndarray],
         K: int,
         N_padded: int,
         num_banks: int,
         tile_w: int = 32,
-    ) -> int:
-        """Compute the maximum DRAM shard size (bytes) across a list of BSPM assignments.
+    ) -> np.ndarray:
+        """Compute per-expert byte offsets for F1 offset-table kernel addressing.
 
-        Used to enforce uniform expert sizes so DRAMStreamingMatmul's fixed-stride
-        expert indexing (base_addr + expert_idx * stride_bytes) addresses correctly.
+        Each expert is packed at its natural DRAM-aligned shard size (no cross-expert
+        padding). The returned offset table lets the kernel locate expert i via
+        ``base_addr + offsets[i]`` instead of ``base_addr + i * stride_bytes``.
 
         Tile byte sizes by tt-metal format index (must match compressed::TILE_SIZES):
           0=bfp8: 1088 B, 1=bfp4: 576 B, 2=bfp2: 320 B, 3=bfp0: 0 B
@@ -1831,24 +1836,31 @@ class BlitzDecodeWeights:
             tile_w: Tile dimension.
 
         Returns:
-            DRAM-aligned maximum shard size in bytes.
+            uint64 array of shape (num_experts,) where offsets[0] == 0 and
+            offsets[i] == sum of aligned shard sizes for experts 0 .. i-1.
         """
         # Must match _TILE_SIZES in dram_streaming_matmul_compressed/op.py
         tile_bytes = np.array([1088, 576, 320, 0], dtype=np.int64)
         tiles_per_bank_col = (N_padded // tile_w) // num_banks
+        dram_align = ttnn._ttnn.bfp_utils.get_dram_alignment()
 
-        max_shard = 0
+        shard_sizes = []
         for assignment in assignments:
             tile_sizes = tile_bytes[assignment]  # (tiles_h, tiles_w)
+            max_shard = 0
             for b in range(num_banks):
                 col_start = b * tiles_per_bank_col
                 col_end = (b + 1) * tiles_per_bank_col
                 shard_bytes = int(tile_sizes[:, col_start:col_end].sum())
                 if shard_bytes > max_shard:
                     max_shard = shard_bytes
+            aligned = ((max_shard + dram_align - 1) // dram_align) * dram_align
+            shard_sizes.append(aligned)
 
-        dram_align = ttnn._ttnn.bfp_utils.get_dram_alignment()
-        return ((max_shard + dram_align - 1) // dram_align) * dram_align
+        offsets = np.zeros(len(assignments), dtype=np.uint64)
+        for i in range(1, len(assignments)):
+            offsets[i] = offsets[i - 1] + shard_sizes[i - 1]
+        return offsets
 
     @staticmethod
     def _tilize_and_pack_bfp8(data_2d: torch.Tensor, tile_h: int = 32, tile_w: int = 32) -> bytes:
