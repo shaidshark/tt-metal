@@ -1544,20 +1544,23 @@ class BlitzDecodeWeights:
                     )
                     tensors.append(ct)  # Keep full CompressedTensor for assignment round-trip
                 else:
-                    # Original uniform bfloat4_b path
+                    # Original uniform bfloat4_b path.
+                    # Two-step: pack off-device first (avoids C++ keyword-arg binding
+                    # bug in from_torch for bfloat4_b when device/memory_config are
+                    # passed together), then move to sharded DRAM.
+                    # TILE_LAYOUT pages are 1088 B so to_memory_config is safe here.
                     w_shuffled = self._shuffle_dram_tiles(w.unsqueeze(0), tile_w, num_banks)
                     w_shuffled = w_shuffled.reshape(1, 1, K, N_padded)
 
-                    tensors.append(
-                        ttnn.from_torch(
-                            w_shuffled.contiguous(),
-                            dtype=ttnn.bfloat4_b,
-                            layout=ttnn.TILE_LAYOUT,
-                            device=device_for_torch,
-                            memory_config=mem_config,
-                            mesh_mapper=mesh_mapper,
-                        )
+                    t = ttnn.from_torch(
+                        w_shuffled.contiguous(),
+                        dtype=ttnn.bfloat4_b,
+                        layout=ttnn.TILE_LAYOUT,
+                        mesh_mapper=mesh_mapper,
                     )
+                    if device_for_torch is not None:
+                        t = ttnn.to_memory_config(t, mem_config, device=device_for_torch)
+                    tensors.append(t)
 
                 if (i + 1) % 32 == 0:
                     compression_type = "compressed" if use_bspm else "bfloat4_b"
