@@ -4,6 +4,7 @@
 
 import os
 from collections import defaultdict
+from dataclasses import fields, replace
 
 import torch
 from loguru import logger
@@ -45,6 +46,42 @@ def max_prefill_chunk_size_cutoff(sequence_length, max_prefill_chunk_size):
 
 def _deepseek_kvdbg_enabled() -> bool:
     return os.getenv("DEEPSEEK_KVDBG", "").lower() in ("1", "true", "yes", "y")
+
+
+def _scatter_sampling_params_to_slots(params: SamplingParams, slots: list[int], max_batch: int) -> SamplingParams:
+    """
+    Scatter formatted sampling params from compact request order into explicit slot indices.
+
+    This is needed for batched prefill, where logits and prompt tokens are placed
+    at their real slot positions before on-device sampling runs.
+
+    Note:
+    - ``seed`` intentionally stays in compact request order. ``SeedManager.reset_seed``
+      maps those values onto ``slots`` separately.
+    - Other per-request sampling fields must be scattered so each occupied slot
+      reads the correct k/p/temp/penalty values.
+    """
+
+    def _scatter_list(values):
+        if not isinstance(values, list):
+            return values
+        values = list(values)
+        if len(values) == 1 and len(slots) > 1:
+            values = values * len(slots)
+        user_vals = values[: len(slots)]
+        filler = values[len(slots)] if len(values) > len(slots) else values[-1]
+        scattered = [filler for _ in range(max_batch)]
+        for value, slot_idx in zip(user_vals, slots):
+            scattered[slot_idx] = value
+        return scattered
+
+    updates = {}
+    for field in fields(SamplingParams):
+        if field.name == "seed":
+            updates[field.name] = getattr(params, field.name)
+        else:
+            updates[field.name] = _scatter_list(getattr(params, field.name))
+    return replace(params, **updates)
 
 
 class Generator(WarmupForwardMixin):
@@ -625,6 +662,7 @@ class Generator(WarmupForwardMixin):
                     sampling_executed = True
 
                     combined_params = format_sampling_params(sampling_params, padded_batch)
+                    combined_params = _scatter_sampling_params_to_slots(combined_params, empty_slots, padded_batch)
                     max_prompt_len = max(int(prompt_lens[i]) for i in range(len(empty_slots)))
                     combined_prompt_tokens = torch.zeros(padded_batch, max_prompt_len, dtype=torch.long)
                     for local_idx, slot in enumerate(empty_slots):
