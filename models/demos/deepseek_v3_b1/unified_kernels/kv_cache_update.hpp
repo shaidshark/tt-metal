@@ -161,10 +161,10 @@ struct KVCacheUpdate {
                 uint32_t num_bytes_per_core = IsRopeCore ? 64 : 1024;
 
                 constexpr uint32_t num_bytes_per_chunk = IsRopeCore ? 64 : (CHUNK_SIZE * 32 * 2);
-                constexpr uint32_t words_per_chunk = num_bytes_per_chunk >> 2;
 
                 cb_wait_front(new_cache_cb, 1);
-                uint32_t new_cache_addr = get_read_ptr(new_cache_cb);
+                uint32_t src_addr = get_read_ptr(new_cache_cb);
+                uint32_t write_addr_offset = offset_in_page * num_bytes_per_chunk;
 
                 for (uint32_t chunk = 0; chunk < NUM_CHUNKS; chunk++) {
                     {
@@ -175,17 +175,15 @@ struct KVCacheUpdate {
 
                     {
                         DeviceZoneScopedN("L1_UPDATE");
-                        uint32_t write_addr = get_read_ptr(kv_cache_intermed_cb) + offset_in_page * num_bytes_per_chunk;
-                        uint32_t src_addr = new_cache_addr + chunk * num_bytes_per_chunk;
-                        volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src_addr);
-                        volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(write_addr);
-                        for (uint32_t i = 0; i < words_per_chunk; ++i) {
-                            dst[i] = src[i];
-                        }
+                        uint32_t write_addr = get_read_ptr(kv_cache_intermed_cb) + write_addr_offset;
+                        noc_async_write(src_addr, get_noc_addr(write_addr), num_bytes_per_chunk);
+                        noc_async_write_barrier();
                     }
 
                     cb_push_back(kv_cache_intermed_sync_cb, CHUNK_SIZE);
                     cb_pop_front(kv_cache_intermed_cb, CHUNK_SIZE);
+
+                    src_addr += num_bytes_per_chunk;
                 }
 
                 cb_pop_front(new_cache_cb, 1);
