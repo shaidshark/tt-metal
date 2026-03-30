@@ -25,6 +25,7 @@ namespace ttnn::device_operation {
 // When true, the framework automatically:
 //   1. Excludes seed from the program hash (so different seeds share cached programs)
 //   2. Patches compute kernel runtime_args[0] with (attrs.seed + core_index) on cache hits
+// See docs/source/ttnn/ttnn/adding_new_ttnn_operation.rst "Automatic Seed Handling" section.
 template <typename T>
 concept HasSeed = requires(const T& t) {
     { t.seed } -> std::convertible_to<uint32_t>;

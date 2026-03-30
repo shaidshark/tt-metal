@@ -116,6 +116,12 @@ then handles program construction, caching, and buffer address patching on cache
    // 2. Declare kernels with compile-time args and config
    //    Use ReaderConfigDescriptor{} for reader, WriterConfigDescriptor{} for writer,
    //    and ComputeConfigDescriptor{...} for compute kernels.
+   //
+   //    IMPORTANT: Kernels are identified by their index in desc.kernels (0, 1, 2, ...).
+   //    The framework uses these indices as kernel handles for runtime argument
+   //    patching on cache hits.  Push kernels in a fixed, deterministic order so
+   //    that the handle assigned at construction time matches the handle used
+   //    during override_runtime_arguments.
    KernelDescriptor reader_desc;
    reader_desc.kernel_source = "path/to/reader_kernel.cpp";
    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
@@ -130,7 +136,6 @@ then handles program construction, caching, and buffer address patching on cache
    compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
    compute_desc.core_ranges = all_cores;
    compute_desc.compile_time_args = {cb_id};
-   // Named compile-time args map string names to CB indices for the kernel
    compute_desc.named_compile_time_args = {
        {"cb_in0", tt::CBIndex::c_0},
        {"cb_out", tt::CBIndex::c_4},
@@ -146,7 +151,7 @@ then handles program construction, caching, and buffer address patching on cache
    reader_desc.runtime_args.emplace_back(
        core, KernelDescriptor::CoreRuntimeArgs{buffer_addr, tiles_per_core, offset});
 
-   // 4. Push kernels — the order matters: kernel index 0, 1, 2, etc.
+   // 4. Push kernels in a fixed order (reader=0, compute=1 here).
    desc.kernels.push_back(std::move(reader_desc));
    desc.kernels.push_back(std::move(compute_desc));
    return desc;
@@ -161,6 +166,29 @@ then handles program construction, caching, and buffer address patching on cache
    compile with a ``'get_named_compile_time_arg_val' was not declared in this
    scope`` error. This applies to all kernel types (reader, writer, and
    compute).
+
+.. note::
+   **Always use** ``named_compile_time_args`` **to map CB indices by name** in every
+   kernel descriptor, even when the kernel only uses positional compile-time args.
+   This enables automated tooling to introspect which circular buffers each kernel
+   references without parsing the kernel source.
+
+Automatic Seed Handling (``HasSeed`` concept)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+If your ``operation_attributes_t`` struct contains a ``uint32_t seed`` field, the
+framework detects it at compile time via the ``HasSeed`` concept
+(defined in ``ttnn/api/ttnn/mesh_device_operation_adapter.hpp``) and automatically:
+
+1. **Excludes** ``seed`` from the program cache hash, so invocations that differ
+   only in the seed value share the same cached program.
+2. **Patches** compute kernel ``runtime_args[0]`` with ``(seed + core_index)`` on
+   every cache hit, ensuring each core receives a unique seed without any manual
+   ``override_runtime_arguments`` code.
+
+To opt in, simply add a ``uint32_t seed`` field to your attributes struct and set
+``runtime_args[0]`` to ``(seed + core_index)`` in ``create_descriptor``. The
+framework handles the rest. See the ``bernoulli`` operation for a concrete example.
 
 Full example files:
 
