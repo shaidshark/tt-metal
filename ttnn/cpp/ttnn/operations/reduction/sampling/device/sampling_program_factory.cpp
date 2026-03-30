@@ -22,11 +22,13 @@ SamplingProgramFactory::cached_program_t SamplingProgramFactory::create(
     const auto& p = tensor_args.p;
     const auto& temp = tensor_args.temp;
 
-    const auto& seed = operation_attributes.seed;
     const auto& sub_core_grids = operation_attributes.sub_core_grids;
 
     tt::tt_metal::Program program{};
-    uint32_t random_seed = 0;
+    // Temporary debug override: force a fixed sampling-kernel RNG seed so CI can
+    // isolate batched request/slot issues from the legacy manual_seed path.
+    constexpr uint32_t kDebugFixedSamplingSeed = 123;
+    uint32_t random_seed = kDebugFixedSamplingSeed;
 
     tt::DataFormat input_values_cb_data_format =
         tt::tt_metal::datatype_to_dataformat_converter(input_values_tensor.dtype());
@@ -63,10 +65,6 @@ SamplingProgramFactory::cached_program_t SamplingProgramFactory::create(
         core_grid = sub_core_grids.value();
     }
     auto cores = corerange_to_cores(core_grid, num_cores, true);
-
-    if (seed.has_value()) {
-        random_seed = seed.value();
-    }
 
     // for streaming in input
     uint32_t num_cb_unit = 2;
