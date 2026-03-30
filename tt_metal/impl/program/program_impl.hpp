@@ -310,6 +310,7 @@ public:
     // Dispatches detail::collect_kernel_meta, device is nullable
     std::vector<detail::KernelMeta> collect_kernel_meta(IDevice* device) const;
 
+
 private:
     HWCommandQueue* last_used_command_queue_for_testing = nullptr;
 
