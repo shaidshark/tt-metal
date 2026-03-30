@@ -53,6 +53,7 @@ struct KVCacheUpdate {
         uint32_t kv_cache_buffer_base_addr;
         uint32_t local_cur_pos;
         uint32_t kv_cache_intermed_cb;
+        uint32_t kv_cache_intermed_sync_cb;
         uint32_t kv_cache_output_cb;
         uint32_t kv_rmsnorm_output_cb;
         uint32_t krope_output_cb;
@@ -74,6 +75,7 @@ struct KVCacheUpdate {
         uint32_t kv_cache_input_cb;
         uint32_t kv_cache_output_cb;
         uint32_t kv_cache_intermed_cb;
+        uint32_t kv_cache_intermed_sync_cb;
     };
 
     using RTArgs = unified_kernels::SelectByRISCV<WriterArgs, ReaderArgs, ComputeArgs>;
@@ -152,6 +154,7 @@ struct KVCacheUpdate {
                 }
 #elif defined(COMPILE_FOR_NCRISC)
                 uint32_t kv_cache_intermed_cb = args.kv_cache_intermed_cb;
+                uint32_t kv_cache_intermed_sync_cb = args.kv_cache_intermed_sync_cb;
                 uint32_t kv_cache_output_cb = args.kv_cache_output_cb;
                 uint32_t new_cache_cb = IsRopeCore ? args.krope_output_cb : args.kv_rmsnorm_output_cb;
                 uint32_t offset_in_page = cur_pos % CACHES_PER_BLOCK;
@@ -166,15 +169,13 @@ struct KVCacheUpdate {
                 for (uint32_t chunk = 0; chunk < NUM_CHUNKS; chunk++) {
                     {
                         DeviceZoneScopedN("WAIT_UNTILIZE");
-                        cb_wait_front(kv_cache_intermed_cb, (chunk + 1) * CHUNK_SIZE);
+                        cb_reserve_back(kv_cache_intermed_cb, CHUNK_SIZE);
+                        cb_wait_front(kv_cache_intermed_cb, CHUNK_SIZE);
                     }
 
                     {
                         DeviceZoneScopedN("L1_UPDATE");
-                        uint32_t intermed_tile_size = get_tile_size(kv_cache_intermed_cb);
-                        uint32_t write_addr = get_read_ptr(kv_cache_intermed_cb) +
-                                              chunk * CHUNK_SIZE * intermed_tile_size +
-                                              offset_in_page * num_bytes_per_chunk;
+                        uint32_t write_addr = get_read_ptr(kv_cache_intermed_cb) + offset_in_page * num_bytes_per_chunk;
                         uint32_t src_addr = new_cache_addr + chunk * num_bytes_per_chunk;
                         volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src_addr);
                         volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(write_addr);
@@ -182,32 +183,38 @@ struct KVCacheUpdate {
                             dst[i] = src[i];
                         }
                     }
+
+                    cb_push_back(kv_cache_intermed_sync_cb, CHUNK_SIZE);
+                    cb_pop_front(kv_cache_intermed_cb, CHUNK_SIZE);
                 }
 
                 cb_pop_front(new_cache_cb, 1);
-                cb_push_back(kv_cache_intermed_cb, 1);
 
                 // Phase 2: Wait for tilize to complete, write to DRAM
-                {
-                    DeviceZoneScopedN("WAIT_TILIZE");
-                    cb_wait_front(kv_cache_output_cb, kv_cache_num_tiles);
-                }
-
-                {
-                    DeviceZoneScopedN("WRITE_TO_DRAM");
-                    uint32_t cb_addr = get_read_ptr(kv_cache_output_cb);
-                    for (uint32_t i = 0; i < kv_cache_num_tiles; i++) {
-                        noc_async_write_page(kv_cache_page_id_start + i, kv_tensor_accessor, cb_addr);
-                        cb_addr += kv_tensor_accessor.get_aligned_page_size();
+                for (uint32_t chunk = 0; chunk < NUM_CHUNKS; chunk++) {
+                    {
+                        DeviceZoneScopedN("WAIT_TILIZE");
+                        cb_wait_front(kv_cache_output_cb, CHUNK_SIZE);
                     }
-                    noc_async_write_barrier();
-                    cb_pop_front(kv_cache_output_cb, kv_cache_num_tiles);
+
+                    {
+                        DeviceZoneScopedN("WRITE_TO_DRAM");
+                        uint32_t tile_offset = chunk * CHUNK_SIZE;
+                        uint32_t cb_addr = get_read_ptr(kv_cache_output_cb);
+                        for (uint32_t i = 0; i < CHUNK_SIZE; i++) {
+                            noc_async_write_page(kv_cache_page_id_start + tile_offset + i, kv_tensor_accessor, cb_addr);
+                            cb_addr += kv_tensor_accessor.get_aligned_page_size();
+                        }
+                        noc_async_write_barrier();
+                        cb_pop_front(kv_cache_output_cb, CHUNK_SIZE);
+                    }
                 }
 #endif
             }
 #elif defined(COMPILE_FOR_TRISC)
             if constexpr (IsNopeCore || IsRopeCore) {
                 uint32_t kv_cache_intermed_cb = args.kv_cache_intermed_cb;
+                uint32_t kv_cache_intermed_sync_cb = args.kv_cache_intermed_sync_cb;
                 uint32_t kv_cache_input_cb = args.kv_cache_input_cb;
                 uint32_t kv_cache_output_cb = args.kv_cache_output_cb;
                 constexpr uint32_t kv_cache_num_tiles = IsRopeCore ? 1 : 16;
@@ -219,29 +226,26 @@ struct KVCacheUpdate {
                 pack_reconfig_data_format<true>(kv_cache_intermed_cb);
                 pack_untilize_init<CHUNK_SIZE, CHUNK_SIZE>(kv_cache_input_cb, kv_cache_intermed_cb);
                 for (uint32_t chunk = 0; chunk < NUM_CHUNKS; chunk++) {
-                    cb_wait_front(kv_cache_input_cb, CHUNK_SIZE);
                     cb_reserve_back(kv_cache_intermed_cb, CHUNK_SIZE);
+                    cb_wait_front(kv_cache_input_cb, CHUNK_SIZE);
                     pack_untilize_block<CHUNK_SIZE, CHUNK_SIZE>(kv_cache_input_cb, 1, kv_cache_intermed_cb, 0);
-                    cb_pop_front(kv_cache_input_cb, CHUNK_SIZE);
                     cb_push_back(kv_cache_intermed_cb, CHUNK_SIZE);
+                    cb_pop_front(kv_cache_input_cb, CHUNK_SIZE);
                 }
                 pack_untilize_uninit(kv_cache_intermed_cb);
 
-                // Wait for NCRISC L1 update (signals via cb_push_back +1)
-                cb_wait_front(kv_cache_intermed_cb, kv_cache_num_tiles + 1);
-
-                // Phase 2: Tilize each chunk, popping intermed per chunk
-                reconfig_data_format_srca<false, true>(kv_cache_intermed_cb);
+                // Phase 2: Tilize each chunk after NCRISC signals via sync CB
+                reconfig_data_format_srca<false, true>(kv_cache_intermed_sync_cb);
                 pack_reconfig_data_format<true>(kv_cache_output_cb);
-                tilize_init(kv_cache_intermed_cb, CHUNK_SIZE, kv_cache_output_cb);
+                tilize_init(kv_cache_intermed_sync_cb, CHUNK_SIZE, kv_cache_output_cb);
                 for (uint32_t chunk = 0; chunk < NUM_CHUNKS; chunk++) {
                     cb_reserve_back(kv_cache_output_cb, CHUNK_SIZE);
-                    tilize_block(kv_cache_intermed_cb, CHUNK_SIZE, kv_cache_output_cb);
+                    cb_wait_front(kv_cache_intermed_sync_cb, CHUNK_SIZE);
+                    tilize_block(kv_cache_intermed_sync_cb, CHUNK_SIZE, kv_cache_output_cb);
                     cb_push_back(kv_cache_output_cb, CHUNK_SIZE);
-                    cb_pop_front(kv_cache_intermed_cb, CHUNK_SIZE);
+                    cb_pop_front(kv_cache_intermed_sync_cb, CHUNK_SIZE);
                 }
-                tilize_uninit(kv_cache_intermed_cb, kv_cache_output_cb);
-                cb_pop_front(kv_cache_intermed_cb, 1);
+                tilize_uninit(kv_cache_intermed_sync_cb, kv_cache_output_cb);
             }
 #endif
         }

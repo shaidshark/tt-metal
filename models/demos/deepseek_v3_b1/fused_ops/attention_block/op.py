@@ -905,6 +905,7 @@ class AttentionBlock:
 
         kv_cache_output_cb = cb_id_context.get_cb_id(k_df, TD_32x32)  # Output CB for KV Cache Branch
         kv_cache_intermed_cb = cb_id_context.get_cb_id(untilize_df, TD_32x32)  # Intermed CB for KV Cache Branch
+        kv_cache_intermed_sync_cb = cb_id_context.get_cb_id(untilize_df, TD_32x32)  # Sync CB overlapping intermed CB
         kv_cache_input_cb = cb_id_context.get_cb_id(k_df, TD_32x32)  # Input CB for KV Cache Branch
 
         # MLA parameters
@@ -1458,6 +1459,7 @@ class AttentionBlock:
             ("kv_rmsnorm_output_cb", kv_rmsnorm_output_cb),
             ("krope_output_cb", krope_output_cb),
             ("kv_cache_intermed_cb", kv_cache_intermed_cb),
+            ("kv_cache_intermed_sync_cb", kv_cache_intermed_sync_cb),
             ("kv_cache_output_cb", kv_cache_output_cb),
             ("kv_cache_grid_start_y", list(krope_grid.ranges())[0].start.y),
             ("full_grid_mcast_start_x", mcast_dest_noc_start_core.x),
@@ -1476,6 +1478,7 @@ class AttentionBlock:
             ("kv_cache_output_cb", kv_cache_output_cb),
             ("kv_cache_input_cb", kv_cache_input_cb),
             ("kv_cache_intermed_cb", kv_cache_intermed_cb),
+            ("kv_cache_intermed_sync_cb", kv_cache_intermed_sync_cb),
         ]
 
         # Flash MLA named compile-time args
@@ -2470,15 +2473,23 @@ class AttentionBlock:
             page_size=TILE_32x32.get_tile_size(untilize_df),
             tile=ttnn.TileDescriptor(TILE_32x32),
         )
-        # One extra tile for syncing, can optimize to remove
+        kv_cache_intermed_sync_cb_format = ttnn.CBFormatDescriptor(
+            buffer_index=kv_cache_intermed_sync_cb,
+            data_format=untilize_df,
+            page_size=TILE_32x32.get_tile_size(untilize_df),
+            tile=ttnn.TileDescriptor(TILE_32x32),
+        )
         kv_cache_intermed_cb_descriptor = ttnn.cb_descriptor_from_sharded_tensor(
             kv_cache_intermed_cb,
             ref_sdpa_forwarder_scratch,
             address_offset=sdpa_forwarder_scratch_running_offset,
-            total_size=(kv_cache_num_tiles + 1) * TILE_32x32.get_tile_size(untilize_df),
+            total_size=kv_cache_num_tiles * TILE_32x32.get_tile_size(untilize_df),
             core_ranges=full_device_grid,
         )
-        kv_cache_intermed_cb_descriptor.format_descriptors = [kv_cache_intermed_cb_format]
+        kv_cache_intermed_cb_descriptor.format_descriptors = [
+            kv_cache_intermed_cb_format,
+            kv_cache_intermed_sync_cb_format,
+        ]
         sdpa_forwarder_scratch_running_offset += kv_cache_intermed_cb_descriptor.total_size
         # Flash MLA cb descriptors
         mla_cb_descriptors = []
@@ -3421,17 +3432,18 @@ class AttentionBlock:
                     kv_cache_input_cb,  # idx 4
                     kv_cache_output_cb,  # idx 5
                     kv_cache_intermed_cb,  # idx 6
-                    position_ids_tensor_addr,  # idx 7
-                    matmul_weights_addr,  # idx 8
-                    matmul2_weights_addr,  # idx 9
-                    dkv_matmul_weights_addr,  # idx 10
-                    matmul3_weights_addr,  # idx 11
-                    matmul4_weights_addr,  # idx 12
-                    matmul5_weights_addr,  # idx 13
-                    qrope_trans_mat_addr,  # idx 14
-                    gamma_addr,  # idx 15
-                    rmsnorm2_gamma_addr,  # idx 16
-                    kv_rmsnorm_gamma_addr,  # idx 17
+                    kv_cache_intermed_sync_cb,  # idx 7
+                    position_ids_tensor_addr,  # idx 8
+                    matmul_weights_addr,  # idx 9
+                    matmul2_weights_addr,  # idx 10
+                    dkv_matmul_weights_addr,  # idx 11
+                    matmul3_weights_addr,  # idx 12
+                    matmul4_weights_addr,  # idx 13
+                    matmul5_weights_addr,  # idx 14
+                    qrope_trans_mat_addr,  # idx 15
+                    gamma_addr,  # idx 16
+                    rmsnorm2_gamma_addr,  # idx 17
+                    kv_rmsnorm_gamma_addr,  # idx 18
                 ]
 
                 qrope_ncrisc_addr_args = [

@@ -565,6 +565,7 @@ class PreSDPA:
         kv_cache_output_cb = 32  # Output CB for KV Cache Branch
         kv_cache_intermed_cb = 33  # Intermed CB for KV Cache Branch
         kv_cache_input_cb = 34  # Input CB for KV Cache Branch
+        kv_cache_intermed_sync_cb = 30  # Sync CB overlapping intermed CB for NCRISC->TRISC signaling
 
         # MLA parameters
         mla_q_in_cb = create_q_heads_out_cb  # In for MLA q heads
@@ -1077,6 +1078,7 @@ class PreSDPA:
         device_chunk_size = flash_mla_program_config.device_chunk_size
         kv_cache_ncrisc_named_compile_time_args = [
             ("kv_cache_intermed_cb", kv_cache_intermed_cb),
+            ("kv_cache_intermed_sync_cb", kv_cache_intermed_sync_cb),
             ("kv_cache_output_cb", kv_cache_output_cb),
             ("kv_cache_grid_start_y", list(krope_grid.ranges())[0].start.y),
             ("full_grid_mcast_start_x", mcast_dest_noc_start_core.x),
@@ -1095,6 +1097,7 @@ class PreSDPA:
             ("kv_cache_output_cb", kv_cache_output_cb),
             ("kv_cache_input_cb", kv_cache_input_cb),
             ("kv_cache_intermed_cb", kv_cache_intermed_cb),
+            ("kv_cache_intermed_sync_cb", kv_cache_intermed_sync_cb),
         ]
 
         # Flash MLA named compile-time args
@@ -1784,11 +1787,16 @@ class PreSDPA:
                     page_size=TILE_32x32.get_tile_size(ttnn.bfloat16),
                     tile=ttnn.TileDescriptor(TILE_32x32),
                 )
-                # One extra tile for syncing, can optimize to remove
+                kv_cache_intermed_sync_cb_format = ttnn.CBFormatDescriptor(
+                    buffer_index=kv_cache_intermed_sync_cb,
+                    data_format=ttnn.bfloat16,
+                    page_size=TILE_32x32.get_tile_size(ttnn.bfloat16),
+                    tile=ttnn.TileDescriptor(TILE_32x32),
+                )
                 kv_cache_intermed_cb_descriptor = ttnn.CBDescriptor(
-                    total_size=(kv_cache_num_tiles + 1) * TILE_32x32.get_tile_size(ttnn.bfloat16),
+                    total_size=kv_cache_num_tiles * TILE_32x32.get_tile_size(ttnn.bfloat16),
                     core_ranges=kv_cache_update_grid,
-                    format_descriptors=[kv_cache_intermed_cb_format],
+                    format_descriptors=[kv_cache_intermed_cb_format, kv_cache_intermed_sync_cb_format],
                 )
 
                 # Flash MLA cb descriptors
@@ -2046,7 +2054,8 @@ class PreSDPA:
                     kv_cache_input_cb,  # idx 4
                     kv_cache_output_cb,  # idx 5
                     kv_cache_intermed_cb,  # idx 6
-                    position_ids_tensor_addr,  # idx 7
+                    kv_cache_intermed_sync_cb,  # idx 7
+                    position_ids_tensor_addr,  # idx 8
                 ]
 
                 qrope_ncrisc_addr_args = [

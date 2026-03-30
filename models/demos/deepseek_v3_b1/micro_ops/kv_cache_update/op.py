@@ -18,6 +18,7 @@ from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (
 KV_CACHE_INPUT_CB = 31
 KV_CACHE_OUTPUT_CB = 30
 KV_CACHE_INTERMED_CB = 29
+KV_CACHE_INTERMED_SYNC_CB = 28
 KV_RMSNORM_OUTPUT_CB = 26
 KROPE_OUTPUT_CB = 27
 KV_CACHE_NUM_TILES = 16
@@ -77,6 +78,7 @@ class KVCacheUpdate:
             ("kv_rmsnorm_output_cb", KV_RMSNORM_OUTPUT_CB),
             ("krope_output_cb", KROPE_OUTPUT_CB),
             ("kv_cache_intermed_cb", KV_CACHE_INTERMED_CB),
+            ("kv_cache_intermed_sync_cb", KV_CACHE_INTERMED_SYNC_CB),
             ("kv_cache_output_cb", KV_CACHE_OUTPUT_CB),
             ("kv_cache_grid_start_y", list(rope_core_grid.ranges())[0].start.y),
             ("full_grid_mcast_start_x", full_grid_mcast_start_core.x),
@@ -94,6 +96,7 @@ class KVCacheUpdate:
             ("kv_cache_input_cb", KV_CACHE_INPUT_CB),
             ("kv_cache_output_cb", KV_CACHE_OUTPUT_CB),
             ("kv_cache_intermed_cb", KV_CACHE_INTERMED_CB),
+            ("kv_cache_intermed_sync_cb", KV_CACHE_INTERMED_SYNC_CB),
             ("kv_rmsnorm_output_cb", KV_RMSNORM_OUTPUT_CB),
             ("krope_output_cb", KROPE_OUTPUT_CB),
         ]
@@ -119,6 +122,12 @@ class KVCacheUpdate:
             page_size=intermed_page_size,
             tile=ttnn.TileDescriptor(TILE_32x32),
         )
+        kv_cache_intermed_sync_cb_format = ttnn.CBFormatDescriptor(
+            buffer_index=KV_CACHE_INTERMED_SYNC_CB,
+            data_format=ttnn.bfloat16,
+            page_size=intermed_page_size,
+            tile=ttnn.TileDescriptor(TILE_32x32),
+        )
 
         kv_rmsnorm_output_cb_format = ttnn.cb_descriptor_from_sharded_tensor(KV_RMSNORM_OUTPUT_CB, nope_cache_tensor)
 
@@ -138,9 +147,9 @@ class KVCacheUpdate:
                 format_descriptors=[kv_cache_output_cb_format],
             ),
             ttnn.CBDescriptor(
-                total_size=(KV_CACHE_NUM_TILES + 1) * intermed_page_size,
+                total_size=KV_CACHE_NUM_TILES * intermed_page_size,
                 core_ranges=kv_cache_core_grid,
-                format_descriptors=[kv_cache_intermed_cb_format],
+                format_descriptors=[kv_cache_intermed_cb_format, kv_cache_intermed_sync_cb_format],
             ),
         ]
 
