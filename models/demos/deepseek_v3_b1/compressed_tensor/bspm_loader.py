@@ -127,6 +127,16 @@ def load_bspm_for_layer(
             codes: np.ndarray (n_experts, 3, tiles_per_proj) with tt-metal format indices
             codes_bitsculpt: np.ndarray — original BitSculpt codes (for debugging)
     """
+    # Detect Git LFS pointer files before attempting to parse.
+    # LFS pointers start with "version https://..." — reading the magic will
+    # raise ValueError("Invalid magic: b'vers'") which is hard to diagnose.
+    with open(bspm_path, "rb") as _f:
+        _magic = _f.read(4)
+    if _magic == b"vers":
+        raise RuntimeError(
+            f"BSPM file appears to be a Git LFS pointer, not the actual data: {bspm_path}\n"
+            "Run `git lfs install && git lfs pull` in the bit_sculpt repo to download the real files."
+        )
     data = load_binary_precision_map(str(bspm_path), expected_n_experts=expected_n_experts)
     original_codes = data["codes"].copy()
     data["codes_bitsculpt"] = original_codes
