@@ -225,6 +225,7 @@ from ttnn.types import (
     CoreCoord,
     corerange_to_cores,
     Tile,
+    OverlappedTensor,
     Layout,
     ROW_MAJOR_LAYOUT,
     TILE_LAYOUT,
