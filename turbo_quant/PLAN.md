@@ -230,6 +230,91 @@ turbo_quant/
 | Outlier detection | Both static and calibration | Static for simplicity, calibration for structured data |
 | Quantize K, V, or both? | Both | Paper quantizes full KV cache |
 
+## Running Tests
+
+**26 unit tests, ~0.8 seconds on M3 MacBook (CPU).**
+
+The project's root `conftest.py` pulls in heavy dependencies (torch with custom builds,
+multiprocess, etc.), so tests cannot be run via `pytest` from the repo root. Instead:
+
+```bash
+# Activate the venv
+source /Users/mtairum/work/python_venv/bin/activate
+
+# Run all 26 tests
+PYTHONPATH=/path/to/tt-metal python -c "
+from turbo_quant.benchmarks.test_correctness import *
+import torch
+
+TestRotationMatrix().test_orthogonality()
+TestRotationMatrix().test_determinism()
+TestRotationMatrix().test_different_seeds()
+TestCodebook().test_centroids_sorted()
+TestCodebook().test_centroids_symmetric()
+TestCodebook().test_round_trip_identity_for_centroids()
+TestCodebook().test_quantize_range()
+
+q_mse = TurboQuantMSE(head_dim=128, bits=3, device='cpu', dtype=torch.float32)
+TestTurboQuantMSE().test_shape_preservation(q_mse)
+TestTurboQuantMSE().test_reconstruction_error_bounded(q_mse)
+TestTurboQuantMSE().test_zero_input(q_mse)
+TestTurboQuantMSE().test_single_token(q_mse)
+
+q_prod = TurboQuantProd(head_dim=128, bits=3, device='cpu', dtype=torch.float32)
+TestTurboQuantProd().test_shape_preservation(q_prod)
+TestTurboQuantProd().test_inner_product_unbiased(q_prod)
+TestTurboQuantProd().test_lower_error_than_mse_for_inner_products()
+TestTurboQuantProd().test_min_bits_validation()
+
+q_out = OutlierAwareTurboQuant(head_dim=128, outlier_bits=3, normal_bits=2, num_outlier_channels=32, device='cpu', dtype=torch.float32)
+TestOutlierAwareTurboQuant().test_effective_bits(q_out)
+TestOutlierAwareTurboQuant().test_shape_preservation(q_out)
+TestOutlierAwareTurboQuant().test_lower_mse_than_uniform_2bit(q_out)
+TestOutlierAwareTurboQuant().test_higher_mse_than_uniform_3bit(q_out)
+TestOutlierAwareTurboQuant().test_calibration_mode()
+TestOutlierAwareTurboQuant().test_calibration_improves_mse()
+TestOutlierAwareTurboQuant().test_different_bit_configs()
+TestOutlierAwareTurboQuant().test_invalid_num_outlier_channels()
+
+TestTurboQuantCache().test_update_and_retrieve()
+TestTurboQuantCache().test_prod_variant_cache()
+TestTurboQuantCache().test_memory_smaller_than_fp16()
+TestTurboQuantCache().test_outlier_variant_cache()
+
+print('26 tests passed')
+"
+```
+
+### Test Coverage Summary
+
+| Test Class | Count | What it covers |
+|-----------|-------|---------------|
+| `TestRotationMatrix` | 3 | Orthogonality, determinism, seed variation |
+| `TestCodebook` | 4 | Sorted centroids, symmetry, round-trip, index range |
+| `TestTurboQuantMSE` | 4 | Shapes, monotonic MSE, zero input, single token |
+| `TestTurboQuantProd` | 4 | Shapes, IP unbiasedness, IP error, min-bits validation |
+| `TestOutlierAwareTurboQuant` | 7 | Effective bits, MSE ordering, calibration, configs, validation |
+| `TestTurboQuantCache` | 4 | Prefill/decode, all variants, memory compression |
+| **Total** | **26** | **~0.8s on CPU** |
+
+### Running Benchmarks
+
+```bash
+# Synthetic attention quality (no model needed, ~5s)
+PYTHONPATH=/path/to/tt-metal python -m turbo_quant.benchmarks.eval_perplexity --synthetic
+
+# Latency and memory profiling (~30s)
+PYTHONPATH=/path/to/tt-metal python -m turbo_quant.benchmarks.eval_latency
+
+# Needle-in-a-haystack (~10s)
+PYTHONPATH=/path/to/tt-metal python -m turbo_quant.benchmarks.eval_needle
+
+# Real model eval (requires HF token, ~20 min on M3 CPU)
+HF_TOKEN=<token> PYTHONPATH=/path/to/tt-metal python -m turbo_quant.benchmarks.eval_perplexity \
+    --model meta-llama/Llama-3.1-8B-Instruct \
+    --max-samples 100 --max-seq-len 512
+```
+
 ## Remaining Work
 
 - **Bit-packing**: Pack 2/3/4-bit indices into fewer bytes for real memory savings (current: 1.9x, target: 5-8x)
