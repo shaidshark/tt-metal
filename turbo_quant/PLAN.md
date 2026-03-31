@@ -198,7 +198,13 @@ Throughput on M3 MacBook (CPU):
 | outlier 2.25-bit | 1.7M |
 | prod 3-bit | 1.3M |
 
-Memory: ~1.9x compression (limited by uint8 index storage; bit-packing would reach 5-8x).
+Memory compression with bit-packing (vs FP16 baseline):
+
+| Config | Compression |
+|--------|------------|
+| mse 2-bit | 7.1x |
+| mse 3-bit | 4.9x |
+| mse 4-bit | 3.8x |
 
 ## File Structure
 
@@ -208,7 +214,8 @@ turbo_quant/
 ├── codebook.py              # Lloyd-Max codebook precomputation for Beta distribution
 ├── rotation.py              # Random orthogonal matrix generation (QR decomposition)
 ├── quantizer.py             # TurboQuantMSE, TurboQuantProd, OutlierAwareTurboQuant
-├── kv_cache.py              # HuggingFace-compatible KV cache wrapper
+├── bitpack.py               # Bit-packing/unpacking for 1/2/3/4-bit indices
+├── kv_cache.py              # HuggingFace-compatible KV cache wrapper (with bit-packing)
 ├── llama_integration.py     # Patch/hook for LlamaForCausalLM
 ├── benchmarks/
 │   ├── __init__.py
@@ -232,7 +239,7 @@ turbo_quant/
 
 ## Running Tests
 
-**26 unit tests, ~0.8 seconds on M3 MacBook (CPU).**
+**34 unit tests, ~0.8 seconds on M3 MacBook (CPU).**
 
 The project's root `conftest.py` pulls in heavy dependencies (torch with custom builds,
 multiprocess, etc.), so tests cannot be run via `pytest` from the repo root. Instead:
@@ -241,7 +248,7 @@ multiprocess, etc.), so tests cannot be run via `pytest` from the repo root. Ins
 # Activate the venv
 source /Users/mtairum/work/python_venv/bin/activate
 
-# Run all 26 tests
+# Run all 34 tests
 PYTHONPATH=/path/to/tt-metal python -c "
 from turbo_quant.benchmarks.test_correctness import *
 import torch
@@ -276,12 +283,21 @@ TestOutlierAwareTurboQuant().test_calibration_improves_mse()
 TestOutlierAwareTurboQuant().test_different_bit_configs()
 TestOutlierAwareTurboQuant().test_invalid_num_outlier_channels()
 
+TestBitPack().test_round_trip_all_bitwidths()
+TestBitPack().test_compression_ratio()
+TestBitPack().test_packed_size_matches()
+TestBitPack().test_multidim_shapes()
+TestBitPack().test_boundary_values()
+TestBitPack().test_invalid_bits_raises()
+
 TestTurboQuantCache().test_update_and_retrieve()
 TestTurboQuantCache().test_prod_variant_cache()
 TestTurboQuantCache().test_memory_smaller_than_fp16()
+TestTurboQuantCache().test_bitpack_compression_ratios()
+TestTurboQuantCache().test_bitpack_reconstruction_matches_unpacked()
 TestTurboQuantCache().test_outlier_variant_cache()
 
-print('26 tests passed')
+print('34 tests passed')
 "
 ```
 
@@ -294,8 +310,9 @@ print('26 tests passed')
 | `TestTurboQuantMSE` | 4 | Shapes, monotonic MSE, zero input, single token |
 | `TestTurboQuantProd` | 4 | Shapes, IP unbiasedness, IP error, min-bits validation |
 | `TestOutlierAwareTurboQuant` | 7 | Effective bits, MSE ordering, calibration, configs, validation |
-| `TestTurboQuantCache` | 4 | Prefill/decode, all variants, memory compression |
-| **Total** | **26** | **~0.8s on CPU** |
+| `TestBitPack` | 6 | Round-trip all bit-widths, compression ratios, shapes, boundaries |
+| `TestTurboQuantCache` | 6 | Prefill/decode, all variants, memory, bitpack compression+reconstruction |
+| **Total** | **34** | **~0.8s on CPU** |
 
 ### Running Benchmarks
 
@@ -315,9 +332,18 @@ HF_TOKEN=<token> PYTHONPATH=/path/to/tt-metal python -m turbo_quant.benchmarks.e
     --max-samples 100 --max-seq-len 512
 ```
 
+## Completed Extras
+
+### Bit-packing (`bitpack.py`) — DONE
+Packs b-bit indices into uint8 bytes using vectorized torch operations:
+- 1-bit: 8 per byte (8x), 2-bit: 4 per byte (4x), 3-bit: 8 per 3 bytes (2.67x), 4-bit: 2 per byte (2x)
+- Enabled by default for MSE variant (`use_bitpack=True` in `TurboQuantCache`)
+- Compression vs FP16: 7.1x at 2-bit, 4.9x at 3-bit, 3.8x at 4-bit
+- Not yet supported for outlier (mixed bit-widths) and prod (extra QJL signs) variants
+
 ## Remaining Work
 
-- **Bit-packing**: Pack 2/3/4-bit indices into fewer bytes for real memory savings (current: 1.9x, target: 5-8x)
-- **End-to-end generation test**: Run `generate_with_turbo_quant()` on Llama-3.1-8B with actual text generation
-- **LongBench evaluation**: Full LongBench suite to reproduce paper numbers
+- **Bit-packing for outlier/prod variants**: Extend packing to handle mixed bit-widths (outlier) and QJL sign tensors (prod)
+- **End-to-end generation test**: Run `generate_with_turbo_quant()` on Llama-3.1-8B with actual text generation — requires updating `llama_integration.py` for transformers 5.x `DynamicCache` API
+- **LongBench evaluation**: Full LongBench suite to reproduce paper numbers (49.44 at 2.5-bit, 50.06 at 3.5-bit)
 - **TTNN port**: Implement TurboQuant kernels for Tenstorrent hardware
