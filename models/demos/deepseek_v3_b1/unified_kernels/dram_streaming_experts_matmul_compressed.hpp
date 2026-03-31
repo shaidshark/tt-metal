@@ -67,11 +67,11 @@ struct DRAMStreamingExpertsMatmulCompressed {
         uint32_t pipeline_sem_id_,
         uint32_t next_core_noc_x_,
         uint32_t next_core_noc_y_,
-        uint32_t selected_experts_k_,  // number of selected experts to process
-        uint32_t cb_expert_offsets_,   // CB holding per-expert byte offsets (uint32 x num_all_experts)
-        uint32_t enable_indexing_,     // 1 if expert indices come from cb_index; 0 if sequential
-        uint32_t cb_index_,            // CB holding selected expert indices (uint16 array)
-        uint32_t index_offset_,        // offset into cb_index (or base expert index when hardcoded)
+        uint32_t selected_experts_k_,      // number of selected experts to process
+        uint32_t expert_offsets_l1_addr_,  // L1 addr of per-expert byte offset table (uint32 x num_experts)
+        uint32_t enable_indexing_,         // 1 if expert indices come from cb_index; 0 if sequential
+        uint32_t cb_index_,                // CB holding selected expert indices (uint16 array)
+        uint32_t index_offset_,            // offset into cb_index (or base expert index when hardcoded)
         uint32_t use_hardcoded_expert_index_ = 0>
     struct ReaderCTArgs {
         static constexpr uint32_t cb_in1 = cb_in1_;
@@ -91,7 +91,7 @@ struct DRAMStreamingExpertsMatmulCompressed {
         static constexpr uint32_t next_core_noc_x = next_core_noc_x_;
         static constexpr uint32_t next_core_noc_y = next_core_noc_y_;
         static constexpr uint32_t selected_experts_k = selected_experts_k_;
-        static constexpr uint32_t cb_expert_offsets = cb_expert_offsets_;
+        static constexpr uint32_t expert_offsets_l1_addr = expert_offsets_l1_addr_;
         static constexpr bool enable_indexing = enable_indexing_ == 1;
         static constexpr uint32_t cb_index = cb_index_;
         static constexpr uint32_t index_offset = index_offset_;
@@ -143,11 +143,11 @@ struct DRAMStreamingExpertsMatmulCompressed {
             // tiles from DRAM using variable-size subblocks.
             //
             // Expert addressing:
-            //   expert_base_offset = cb_expert_offsets[expert_idx]  (F1: no padding)
+            //   expert_base_offset = expert_offsets_l1_addr[expert_idx]  (F1: no padding)
             //   DRAM read address  = in1_tensor_addr + expert_base_offset + dram_start_offset
             //
-            // The offset table CB contains uint32 offsets for all experts in
-            // the layer, indexed by expert_idx.  It is preloaded from host.
+            // The offset table is a pre-populated L1 tensor holding uint32 byte
+            // offsets for each expert, indexed by expert_idx.
             // ================================================================
             constexpr uint32_t per_expert_iterations = CTArgs::num_subblocks_k * CTArgs::per_core_n;
             constexpr uint32_t dram_bank_id = CTArgs::bank_id;
@@ -173,10 +173,9 @@ struct DRAMStreamingExpertsMatmulCompressed {
                 }
             }
 
-            // --- Load per-expert byte offsets from offset table CB ---
-            cb_wait_front(CTArgs::cb_expert_offsets, 1);
+            // --- Load per-expert byte offsets from pre-populated L1 table ---
             volatile tt_l1_ptr uint32_t* offset_table_ptr =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(CTArgs::cb_expert_offsets));
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(CTArgs::expert_offsets_l1_addr);
 
             uint32_t expert_base_offsets[CTArgs::selected_experts_k];
             for (uint32_t e = 0; e < CTArgs::selected_experts_k; e++) {
@@ -284,7 +283,6 @@ struct DRAMStreamingExpertsMatmulCompressed {
             if constexpr (CTArgs::enable_indexing) {
                 cb_pop_front(CTArgs::cb_index, 1);
             }
-            cb_pop_front(CTArgs::cb_expert_offsets, 1);
 
 #elif defined(COMPILE_FOR_TRISC)
             // ================================================================

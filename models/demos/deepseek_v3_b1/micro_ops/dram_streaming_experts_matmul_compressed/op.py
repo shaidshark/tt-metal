@@ -112,7 +112,6 @@ class DRAMStreamingExpertsMatmulCompressed:
         cb_in0 = 0  # A tensor (HEIGHT_SHARDED, replicated)
         cb_in1 = 1  # Working buffer for streaming
         cb_out = 2  # Output tensor
-        cb_expert_offsets = 3  # Per-expert byte offset table
 
         # CB0: A tensor — tensor-backed
         cb0_desc = ttnn.cb_descriptor_from_sharded_tensor(cb_in0, input_a)
@@ -174,9 +173,9 @@ class DRAMStreamingExpertsMatmulCompressed:
             device=device,
             memory_config=offsets_mem_config,
         )
-        cb3_desc = ttnn.cb_descriptor_from_sharded_tensor(cb_expert_offsets, offsets_tensor)
+        expert_offsets_l1_addr = offsets_tensor.buffer_address()
 
-        cbs = [cb0_desc, cb1_desc, cb2_desc, cb3_desc]
+        cbs = [cb0_desc, cb1_desc, cb2_desc]
 
         # DRAM base address (from expert-0's data tensor)
         in1_buffer_addr = cts[0].data.buffer_address()
@@ -301,7 +300,7 @@ class DRAMStreamingExpertsMatmulCompressed:
             ("cb_in1_size_bytes", cb_in1_total_bytes),
             ("noc_max_page_size", noc_max_page_size),
             ("selected_experts_k", selected_experts_k),
-            ("cb_expert_offsets", cb_expert_offsets),
+            ("expert_offsets_l1_addr", expert_offsets_l1_addr),
         ]
 
         brisc_named_args = [

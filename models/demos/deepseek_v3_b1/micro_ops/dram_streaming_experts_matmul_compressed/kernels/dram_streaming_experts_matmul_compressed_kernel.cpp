@@ -4,7 +4,7 @@
 // DRAM Streaming Matmul with Compressed Weights — Multi-Expert
 //
 // Extends DRAMStreamingMatmulCompressed to process multiple experts per dispatch.
-// Expert byte offsets are loaded from a per-core CB instead of using fixed stride.
+// Expert byte offsets are loaded from a pre-populated L1 table instead of using fixed stride.
 // BRISC: no-op. TRISC: compressed matmul, all experts sequentially.
 
 #include "../../../unified_kernels/kernel_op_api.hpp"
@@ -35,20 +35,16 @@ void kernel_main() {
         0,  // next_core_noc_x  — unused
         0,  // next_core_noc_y  — unused
         get_named_compile_time_arg_val("selected_experts_k"),
-        get_named_compile_time_arg_val("cb_expert_offsets"),
+        get_named_compile_time_arg_val("expert_offsets_l1_addr"),
         0,   // enable_indexing  — always 0 (experts in order 0..k-1)
         0,   // cb_index         — unused
         0>;  // index_offset     — unused
 
     constexpr uint32_t cb_in0 = get_named_compile_time_arg_val("cb_in0");
     constexpr uint32_t num_tiles_k = get_named_compile_time_arg_val("num_tiles_k");
-    constexpr uint32_t cb_expert_offsets_setup = get_named_compile_time_arg_val("cb_expert_offsets");
 
     if constexpr (Core::is_active_core) {
         unified_kernels::setup_sharded_buffer(cb_in0, num_tiles_k);
-        // cb_expert_offsets is a pre-populated L1 tensor; push 1 page so that
-        // cb_wait_front(cb_expert_offsets, 1) inside Op::impl() can proceed.
-        unified_kernels::setup_sharded_buffer(cb_expert_offsets_setup, 1);
     }
 
 #elif defined(COMPILE_FOR_BRISC)
