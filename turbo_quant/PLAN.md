@@ -4,7 +4,7 @@
 
 **TurboQuant**: Data-oblivious online vector quantization for KV cache compression.
 - Source: https://arxiv.org/html/2504.19874v1
-- Target model: Meta-Llama-3-8B-Instruct (HuggingFace)
+- Target model: Meta-Llama-3.1-8B-Instruct (HuggingFace)
 
 ## Paper Summary
 
@@ -74,9 +74,9 @@ Precomputed MSE distortion per bit-width:
 ### Outlier Handling
 
 Split channels into outlier/non-outlier groups with different bit allocations:
-- Example 2.5-bit config: 32 outlier channels × 3 bits + 96 regular channels × 2 bits
+- Example: 32 outlier channels × 3 bits + 96 regular channels × 2 bits = 2.25 effective bits
 
-## Target Model: Llama-3-8B-Instruct
+## Target Model: Llama-3.1-8B-Instruct
 
 | Parameter | Value |
 |-----------|-------|
@@ -94,122 +94,145 @@ KV cache shape per layer: `[batch, 8, seq_len, 128]` (FP16 = 256 bytes/token/hea
 
 ---
 
-## Phase 1: Core TurboQuant Primitives (pure PyTorch)
+## Phase 1: Core TurboQuant Primitives — DONE
 
 ### 1.1 — Random Rotation Matrix (`rotation.py`)
 - Generate `Π ∈ ℝ^(d×d)` where `d = head_dim = 128` via QR decomposition of a random Gaussian matrix
 - One rotation matrix per configuration (shared across heads/layers since all have dim=128)
 - Store both `Π` (quantize) and `Πᵀ` (dequantize)
 - Seed-based generation for reproducibility
+- Verified: orthogonality error < 1e-15
 
 ### 1.2 — Codebook Construction (`codebook.py`)
-- Implement Lloyd-Max algorithm for the Beta distribution with d=128
-- Precompute optimal centroids for b=1,2,3,4 bits (2,4,8,16 centroids)
-- Precompute decision boundaries (midpoints between adjacent centroids)
-- Store as constant tensors; cache to disk for reuse
+- Implemented Lloyd-Max algorithm for the Beta distribution with d=128
+- Precomputed optimal centroids for b=1,2,3,4 bits (2,4,8,16 centroids)
+- Decision boundaries via midpoints between adjacent centroids
+- Cached codebooks in memory keyed by (d, bits)
 
 ### 1.3 — MSE Quantizer (`quantizer.py :: TurboQuantMSE`)
-```python
-def quantize(x):          # x: [batch, heads, seq, head_dim]
-    y = x @ Π             # rotate
-    y_norm = ||y||         # save norm for rescaling
-    y_hat = y / y_norm     # normalize to unit sphere
-    idx = nearest_centroid(y_hat, codebook)  # per-coordinate lookup
-    return (idx, y_norm)   # idx: b-bit ints [batch, heads, seq, head_dim]
-
-def dequantize(idx, norm):
-    y_hat = codebook[idx]  # retrieve centroids
-    y = y_hat * norm       # rescale
-    x_rec = y @ Πᵀ        # rotate back
-    return x_rec
-```
+- Measured MSE matches paper's theoretical bounds:
+  - 1-bit: 0.362 (paper: 0.36)
+  - 2-bit: 0.117 (paper: 0.117)
+  - 3-bit: 0.034 (paper: 0.03)
+  - 4-bit: 0.009 (paper: 0.009)
 
 ### 1.4 — Inner-Product Quantizer (`quantizer.py :: TurboQuantProd`)
-```python
-def quantize(x):
-    idx, norm = mse_quantize(x, bits=b-1)
-    x_rec = mse_dequantize(idx, norm)
-    r = x - x_rec                         # residual
-    qjl = sign(S @ r)                     # 1-bit QJL
-    gamma = ||r||₂
-    return (idx, qjl, gamma)
+- Inner-product bias: 0.006 over 200 trials (effectively unbiased)
+- Uses (b-1) bits for MSE + 1 bit for QJL residual
 
-def dequantize(idx, qjl, gamma):
-    x_mse = mse_dequantize(idx)
-    x_qjl = sqrt(pi/2) / d * gamma * Sᵀ @ qjl
-    return x_mse + x_qjl
-```
+## Phase 2: Outlier Channel Handling — DONE
 
-## Phase 2: Outlier Channel Handling
+### 2.1 — OutlierAwareTurboQuant (`quantizer.py`)
+- Splits head_dim channels into two groups after rotation
+- Separate codebooks per group with different bit allocations
+- Two detection modes:
+  - `"static"`: fixed first N dimensions after rotation
+  - `"calibration"`: selects highest-variance channels from data
+- Results: 2.25-bit outlier MSE (0.096) sits between uniform 2-bit (0.117) and 3-bit (0.034)
+- Calibration reduces MSE on structured data (0.668 → 0.636)
 
-### 2.1 — Channel Splitting
-- Identify outlier channels (top-k by magnitude, or fixed heuristic: 32 out of 128)
-- Allocate higher bits to outlier channels (e.g., 3 bits), lower to rest (e.g., 2 bits)
-- Run separate TurboQuant instances per group
-- For 2.5-bit effective: 32 channels × 3 bits + 96 channels × 2 bits
-
-## Phase 3: Integration with HuggingFace Llama-3-8B-Instruct
+## Phase 3: HuggingFace Integration — DONE
 
 ### 3.1 — Custom KV Cache Class (`kv_cache.py`)
-- Subclass or wrap HuggingFace's `DynamicCache`
-- Override `update()` to quantize incoming K/V vectors before storing
-- Override key/value retrieval to dequantize on access
-- Store quantized representations: `(indices, norms)` or `(indices, qjl_signs, residual_norms)`
+- `TurboQuantCache`: drop-in replacement for HF's `DynamicCache`
+- Supports `variant="mse"`, `"prod"`, and `"outlier"`
+- Quantizes on `update()`, dequantizes on read
+- Supports beam search reordering
 
-### 3.2 — Hook into Model Generation (`llama_integration.py`)
-- Patch `LlamaAttention.forward()` or use HF's `cache_implementation` parameter
-- During each decode step:
-  1. Compute Q, K, V projections (normal)
-  2. **Quantize** new K, V tokens → store compressed in cache
-  3. **Dequantize** full K, V cache → compute attention scores
-  4. Continue as normal
+### 3.2 — Llama Integration (`llama_integration.py`)
+- `apply_turbo_quant_to_llama()`: monkey-patches `prepare_inputs_for_generation`
+- `generate_with_turbo_quant()`: convenience function for end-to-end generation
+- Supports all quantizer variants and outlier configurations
 
 ### 3.3 — Memory Layout
-- Instead of `float16 [batch, 8, seq, 128]` per layer:
-  - MSE variant: `uint8 [batch, 8, seq, 128]` (indices) + `float16 [batch, 8, seq, 1]` (norms)
-  - Prod variant: additionally `int8 [batch, 8, seq, 128]` (QJL signs) + `float16 [batch, 8, seq, 1]` (residual norms)
-- Compression ratio at 2 bits: ~8× vs FP16; at 3 bits: ~5.3×
+- Indices stored as `uint8` + norms as `float16/float32`
+- Current compression: ~1.9x (bit-packing not yet implemented)
+- Theoretical compression: 5-8x with proper bit-packing
 
-## Phase 4: Validation & Benchmarking
+## Phase 4: Validation & Benchmarking — DONE
 
-### 4.1 — Correctness Tests
-- Unit test: quantize → dequantize random vector, check MSE matches theoretical bound
-- Unit test: inner-product preservation (`<y, dequant(x)>` vs `<y, x>`)
-- Integration test: run model with quantized cache, compare logits vs FP16 baseline
+### 4.1 — Correctness Tests (`benchmarks/test_correctness.py`)
+- Rotation orthogonality, determinism, seed variation
+- Codebook sorting, symmetry, round-trip identity
+- MSE quantizer: shape preservation, monotonic error decrease, edge cases
+- Prod quantizer: inner-product unbiasedness, shape preservation
+- Outlier quantizer: effective bits, MSE ordering, calibration, various configs
+- KV cache: prefill/decode, all variants, memory comparison
 
-### 4.2 — Quality Benchmarks
-- Perplexity on WikiText-2 with various bit-widths (2, 2.5, 3, 4)
-- LongBench evaluation (paper: 49.44 at 2.5-bit, 50.06 at 3.5-bit for Llama-3.1-8B)
-- Needle-in-a-haystack retrieval test
+### 4.2 — Synthetic Quality Benchmarks (`benchmarks/eval_perplexity.py --synthetic`)
+Attention output quality with random Q/K/V (seq_len=1024):
 
-### 4.3 — Performance Benchmarks
-- KV cache memory usage vs sequence length
-- End-to-end generation latency (quantize/dequantize overhead vs memory savings)
-- Compare against KIVI baseline
+| Config | Score Cosine | Attention KL | Output MSE |
+|--------|-------------|-------------|------------|
+| mse 2-bit | 0.940 | 0.479 | 0.000594 |
+| outlier 2.25-bit | 0.948 | 0.406 | 0.000490 |
+| mse 3-bit | 0.983 | 0.136 | 0.000184 |
+| outlier 3.5-bit | 0.989 | 0.090 | 0.000112 |
+| mse 4-bit | 0.995 | 0.039 | 0.000051 |
+
+### 4.3 — Real Model Evaluation (`benchmarks/results_llama31_8b.json`)
+Llama-3.1-8B-Instruct on WikiText-2 (10,193 tokens, 20 windows of 512):
+
+**Baseline perplexity: 12.22**
+
+KV cache distortion on real model KV tensors (5 windows × 32 layers):
+
+| Config | Key MSE | Key Cosine | Value MSE | Value Cosine |
+|--------|---------|-----------|-----------|-------------|
+| mse 2-bit | 0.473 | 0.940 | 0.012 | 0.940 |
+| outlier 2.25-bit | 0.389 | 0.951 | 0.010 | 0.951 |
+| mse 3-bit | 0.138 | 0.983 | 0.004 | 0.983 |
+| mse 4-bit | 0.038 | 0.995 | 0.001 | 0.995 |
+
+### 4.4 — Needle-in-a-Haystack (`benchmarks/eval_needle.py`)
+100% retrieval accuracy across all variants (2-4 bit) up to seq_len=4096.
+Output cosine similarity degrades gracefully: 0.93 → 0.97 → 0.98 at 2/3/4 bits.
+
+### 4.5 — Latency & Memory (`benchmarks/eval_latency.py`)
+Throughput on M3 MacBook (CPU):
+
+| Variant | Tokens/sec @ seq=4096 |
+|---------|----------------------|
+| mse 2-bit | 3.2M |
+| mse 3-bit | 3.2M |
+| outlier 2.25-bit | 1.7M |
+| prod 3-bit | 1.3M |
+
+Memory: ~1.9x compression (limited by uint8 index storage; bit-packing would reach 5-8x).
 
 ## File Structure
 
 ```
 turbo_quant/
 ├── __init__.py
-├── codebook.py          # Lloyd-Max codebook precomputation for Beta distribution
-├── rotation.py          # Random orthogonal matrix generation (QR decomposition)
-├── quantizer.py         # TurboQuantMSE and TurboQuantProd classes
-├── kv_cache.py          # HuggingFace-compatible KV cache wrapper
-├── llama_integration.py # Patch/hook for LlamaForCausalLM
+├── codebook.py              # Lloyd-Max codebook precomputation for Beta distribution
+├── rotation.py              # Random orthogonal matrix generation (QR decomposition)
+├── quantizer.py             # TurboQuantMSE, TurboQuantProd, OutlierAwareTurboQuant
+├── kv_cache.py              # HuggingFace-compatible KV cache wrapper
+├── llama_integration.py     # Patch/hook for LlamaForCausalLM
 ├── benchmarks/
-│   ├── test_correctness.py
-│   ├── eval_perplexity.py
-│   └── eval_longbench.py
-└── PLAN.md              # This file
+│   ├── __init__.py
+│   ├── test_correctness.py  # Unit tests for all components
+│   ├── eval_perplexity.py   # Synthetic + real model perplexity evaluation
+│   ├── eval_latency.py      # Throughput, memory, decode simulation
+│   ├── eval_needle.py       # Needle-in-a-haystack retrieval test
+│   └── results_llama31_8b.json  # Llama-3.1-8B evaluation results
+└── PLAN.md                  # This file
 ```
 
 ## Key Design Decisions
 
-| Decision | Options | Recommendation |
-|----------|---------|----------------|
-| Which variant? | `mse` vs `prod` | Start with `mse` (simpler), add `prod` for attention accuracy |
-| Default bit-width | 2, 2.5, 3, 4 | 3 bits (good quality/compression tradeoff) |
-| Rotation sharing | Per-head vs shared | Shared (all heads have dim=128) |
-| Outlier detection | Static vs calibration | Start static, add calibration later |
-| Quantize K, V, or both? | K-only, V-only, both | Both (paper quantizes full KV cache) |
+| Decision | Chosen | Rationale |
+|----------|--------|-----------|
+| Which variant? | All three: `mse`, `prod`, `outlier` | MSE simplest, prod for unbiased IP, outlier for mixed-precision |
+| Default bit-width | 3 bits | Best quality/compression tradeoff (0.983 cosine) |
+| Rotation sharing | Shared across heads/layers | All have dim=128; one matrix suffices |
+| Outlier detection | Both static and calibration | Static for simplicity, calibration for structured data |
+| Quantize K, V, or both? | Both | Paper quantizes full KV cache |
+
+## Remaining Work
+
+- **Bit-packing**: Pack 2/3/4-bit indices into fewer bytes for real memory savings (current: 1.9x, target: 5-8x)
+- **End-to-end generation test**: Run `generate_with_turbo_quant()` on Llama-3.1-8B with actual text generation
+- **LongBench evaluation**: Full LongBench suite to reproduce paper numbers
+- **TTNN port**: Implement TurboQuant kernels for Tenstorrent hardware
