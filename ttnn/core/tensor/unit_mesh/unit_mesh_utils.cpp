@@ -81,14 +81,13 @@ Tensor aggregate(const std::vector<tt::tt_metal::Tensor>& tensors) {
     auto mesh_buffer = tt::tt_metal::distributed::MeshBuffer::create(
         reference_buffer.global_config(), reference_buffer.device_local_config(), parent_mesh.get(), reference_address);
 
-    tt::tt_metal::DeviceStorage device_storage(mesh_buffer);
-    TT_FATAL(device_storage.get_coords().size() == 1, "mesh_buffer is not on a unit submesh");
+    auto topology = tt::tt_metal::TensorTopology::create_sharded_tensor_topology(
+        tt::tt_metal::distributed::MeshShape(parent_mesh->shape().mesh_size()), /*shard_dim=*/0);
 
-    return Tensor(
-        std::move(device_storage),
-        reference_spec,
-        tt::tt_metal::TensorTopology::create_sharded_tensor_topology(
-            tt::tt_metal::distributed::MeshShape(parent_mesh->shape().mesh_size()), /*shard_dim=*/0));
+    auto result = Tensor(tt::tt_metal::MeshTensor(mesh_buffer, reference_spec, topology));
+    TT_FATAL(result.device_storage().get_coords().size() == 1, "mesh_buffer is not on a unit submesh");
+
+    return result;
 }
 
 std::vector<tt::tt_metal::Tensor> disaggregate(const tt::tt_metal::Tensor& tensor) {
@@ -128,13 +127,13 @@ std::vector<tt::tt_metal::Tensor> disaggregate(const tt::tt_metal::Tensor& tenso
         auto mesh_buffer = tt::tt_metal::distributed::MeshBuffer::create(
             input_mesh_buffer.global_config(), input_mesh_buffer.device_local_config(), submesh.get(), input_address);
 
-        DeviceStorage device_storage(mesh_buffer);
+        Tensor unit_tensor(tt::tt_metal::MeshTensor(mesh_buffer, reference_spec, TensorTopology{}));
         TT_FATAL(
-            device_storage.get_coords().size() == 1 &&
-                device_storage.get_coords()[0] == tt::tt_metal::distributed::MeshCoordinate(0, 0),
+            unit_tensor.device_storage().get_coords().size() == 1 &&
+                unit_tensor.device_storage().get_coords()[0] == tt::tt_metal::distributed::MeshCoordinate(0, 0),
             "mesh_buffer is not on a unit submesh");
 
-        result.push_back(Tensor(std::move(device_storage), reference_spec, TensorTopology{}));
+        result.push_back(std::move(unit_tensor));
     }
 
     return result;
