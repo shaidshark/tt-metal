@@ -1559,7 +1559,7 @@ class BlitzDecodeWeights:
                         mesh_mapper=mesh_mapper,
                     )
                     if device_for_torch is not None:
-                        t = ttnn.to_memory_config(t, mem_config, device=device_for_torch)
+                        t = ttnn.to_memory_config(ttnn.to_device(t, device_for_torch), mem_config)
                     tensors.append(t)
 
                 if (i + 1) % 32 == 0:
