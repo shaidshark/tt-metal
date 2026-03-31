@@ -6,6 +6,7 @@ import torch
 from typing import Optional
 
 from turbo_quant.quantizer import TurboQuantMSE, TurboQuantProd, OutlierAwareTurboQuant
+from turbo_quant.bitpack import pack, unpack
 
 
 class TurboQuantCache:
@@ -29,6 +30,7 @@ class TurboQuantCache:
         normal_bits: int = 2,
         num_outlier_channels: int = 32,
         outlier_mode: str = "static",
+        use_bitpack: bool = True,
     ):
         """
         Args:
@@ -44,6 +46,9 @@ class TurboQuantCache:
             normal_bits: Bit-width for normal channels (only used when variant="outlier").
             num_outlier_channels: Number of outlier channels (only used when variant="outlier").
             outlier_mode: "static" or "calibration" (only used when variant="outlier").
+            use_bitpack: If True, pack indices into fewer bytes for real memory savings.
+                         Disabled for "outlier" variant (mixed bit-widths) and "prod" variant
+                         (QJL signs are already int8).
         """
         self.num_layers = num_layers
         self.head_dim = head_dim
@@ -51,6 +56,9 @@ class TurboQuantCache:
         self.variant = variant
         self.device = device
         self.dtype = dtype
+        # Bit-packing is supported for mse variant (uniform bit-width indices).
+        # Outlier variant has mixed bit-widths per channel, prod has extra QJL signs.
+        self.use_bitpack = use_bitpack and variant == "mse"
 
         # Create quantizer
         if variant == "outlier":
@@ -179,6 +187,8 @@ class TurboQuantCache:
         else:
             # Works for both "mse" and "outlier" — both return (indices, norms)
             indices, norms = self.quantizer.quantize(x)
+            if self.use_bitpack:
+                indices = pack(indices, self.bits)
             return {"indices": indices, "norms": norms}
 
     def _dequantize_cache(self, cache_dict: dict) -> torch.Tensor:
@@ -191,8 +201,10 @@ class TurboQuantCache:
                 cache_dict["residual_norms"],
             )
         else:
-            # Works for both "mse" and "outlier"
-            return self.quantizer.dequantize(cache_dict["indices"], cache_dict["norms"])
+            indices = cache_dict["indices"]
+            if self.use_bitpack:
+                indices = unpack(indices, self.bits, self.head_dim)
+            return self.quantizer.dequantize(indices, cache_dict["norms"])
 
     def _append_quantized(self, existing: dict | None, new: dict) -> dict:
         """Concatenate quantized representations along the sequence dimension (dim=2)."""

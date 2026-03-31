@@ -10,6 +10,7 @@ import pytest
 from turbo_quant.rotation import generate_rotation_matrix
 from turbo_quant.codebook import TurboQuantCodebook, lloyd_max
 from turbo_quant.quantizer import TurboQuantMSE, TurboQuantProd, OutlierAwareTurboQuant
+from turbo_quant.bitpack import pack, unpack, packed_size, compression_ratio
 
 
 DEVICE = "cpu"
@@ -363,6 +364,67 @@ class TestOutlierAwareTurboQuant:
             OutlierAwareTurboQuant(head_dim=128, num_outlier_channels=128)
 
 
+# ---- Bit-packing tests ----
+
+
+class TestBitPack:
+    def test_round_trip_all_bitwidths(self):
+        """Pack then unpack should recover original indices for all bit-widths."""
+        for bits in [1, 2, 3, 4]:
+            idx = torch.randint(0, 1 << bits, (2, 8, 16, 128), dtype=torch.uint8)
+            packed = pack(idx, bits)
+            unpacked = unpack(packed, bits, 128)
+            assert torch.equal(idx, unpacked), f"Round-trip failed for {bits}-bit"
+
+    def test_compression_ratio(self):
+        """Packed tensors should be smaller by the expected ratio."""
+        for bits, expected_ratio in [(1, 8.0), (2, 4.0), (3, 2.67), (4, 2.0)]:
+            idx = torch.randint(0, 1 << bits, (1, 8, 64, 128), dtype=torch.uint8)
+            packed = pack(idx, bits)
+            ratio = idx.nelement() / packed.nelement()
+            assert abs(ratio - expected_ratio) < 0.1, (
+                f"{bits}-bit: expected {expected_ratio}x, got {ratio:.2f}x"
+            )
+
+    def test_packed_size_matches(self):
+        """packed_size() should predict the actual packed last-dim size."""
+        for bits in [1, 2, 3, 4]:
+            n = 128
+            expected = packed_size(n, bits)
+            idx = torch.randint(0, 1 << bits, (n,), dtype=torch.uint8)
+            actual = pack(idx.unsqueeze(0), bits).shape[-1]
+            assert expected == actual, f"{bits}-bit: predicted {expected}, got {actual}"
+
+    def test_multidim_shapes(self):
+        """Packing should preserve all leading dimensions."""
+        for bits in [1, 2, 3, 4]:
+            idx = torch.randint(0, 1 << bits, (3, 7, 5, 128), dtype=torch.uint8)
+            packed = pack(idx, bits)
+            assert packed.shape[:3] == (3, 7, 5)
+            unpacked = unpack(packed, bits, 128)
+            assert unpacked.shape == idx.shape
+
+    def test_boundary_values(self):
+        """Max and min values should survive packing."""
+        for bits in [1, 2, 3, 4]:
+            max_val = (1 << bits) - 1
+            idx = torch.zeros(1, 128, dtype=torch.uint8)
+            idx[0, 0] = 0
+            idx[0, 1] = max_val
+            packed = pack(idx, bits)
+            unpacked = unpack(packed, bits, 128)
+            assert unpacked[0, 0] == 0
+            assert unpacked[0, 1] == max_val
+
+    def test_invalid_bits_raises(self):
+        """Should raise for unsupported bit-widths."""
+        idx = torch.zeros(1, 128, dtype=torch.uint8)
+        with pytest.raises(ValueError):
+            pack(idx, 5)
+        with pytest.raises(ValueError):
+            unpack(idx, 5, 128)
+
+
 # ---- KV Cache tests ----
 
 
@@ -417,6 +479,50 @@ class TestTurboQuantCache:
         assert compressed_bytes < fp16_bytes, (
             f"Compressed ({compressed_bytes}) should be smaller than FP16 ({fp16_bytes})"
         )
+
+    def test_bitpack_compression_ratios(self):
+        """Bit-packed cache should achieve much better compression than unpacked."""
+        from turbo_quant.kv_cache import TurboQuantCache
+
+        seq_len = 1024
+        fp16_bytes = 2 * seq_len * 8 * 128 * 2  # K+V, fp16
+
+        for bits, min_expected_ratio in [(2, 5.0), (3, 3.5), (4, 2.5)]:
+            cache = TurboQuantCache(
+                num_layers=1, head_dim=128, bits=bits, variant="mse",
+                device=DEVICE, dtype=DTYPE, use_bitpack=True,
+            )
+            keys = torch.randn(1, 8, seq_len, 128, device=DEVICE)
+            values = torch.randn(1, 8, seq_len, 128, device=DEVICE)
+            cache.update(keys, values, layer_idx=0)
+
+            compressed = cache.memory_usage_bytes(0)
+            ratio = fp16_bytes / compressed
+            assert ratio >= min_expected_ratio, (
+                f"{bits}-bit: compression {ratio:.1f}x < expected {min_expected_ratio}x"
+            )
+
+    def test_bitpack_reconstruction_matches_unpacked(self):
+        """Packed and unpacked caches should produce identical reconstructions."""
+        from turbo_quant.kv_cache import TurboQuantCache
+
+        for bits in [2, 3, 4]:
+            packed = TurboQuantCache(
+                num_layers=1, head_dim=128, bits=bits, variant="mse",
+                device=DEVICE, dtype=DTYPE, use_bitpack=True,
+            )
+            unpacked = TurboQuantCache(
+                num_layers=1, head_dim=128, bits=bits, variant="mse",
+                device=DEVICE, dtype=DTYPE, use_bitpack=False,
+            )
+            keys = torch.randn(1, 8, 16, 128, device=DEVICE)
+            values = torch.randn(1, 8, 16, 128, device=DEVICE)
+
+            k_p, v_p = packed.update(keys, values, layer_idx=0)
+            k_u, v_u = unpacked.update(keys, values, layer_idx=0)
+
+            assert torch.allclose(k_p, k_u, atol=1e-6), f"{bits}-bit key mismatch"
+            assert torch.allclose(v_p, v_u, atol=1e-6), f"{bits}-bit value mismatch"
 
     def test_outlier_variant_cache(self):
         from turbo_quant.kv_cache import TurboQuantCache
