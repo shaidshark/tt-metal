@@ -37,7 +37,7 @@ class MoEGateConfig:
     num_cores = 110
 
     mm_configs["DEFAULT_PROGRAM_CONFIG"] = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-        compute_with_storage_grid_size=ttnn.CoreCoord(11, 10),
+        allowed_worker_cores=ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(10, 9))}),
         in0_block_w=56,
         out_subblock_h=2,
         out_subblock_w=4,
