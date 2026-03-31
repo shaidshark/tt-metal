@@ -42,9 +42,13 @@ void kernel_main() {
 
     constexpr uint32_t cb_in0 = get_named_compile_time_arg_val("cb_in0");
     constexpr uint32_t num_tiles_k = get_named_compile_time_arg_val("num_tiles_k");
+    constexpr uint32_t cb_expert_offsets_setup = get_named_compile_time_arg_val("cb_expert_offsets");
 
     if constexpr (Core::is_active_core) {
         unified_kernels::setup_sharded_buffer(cb_in0, num_tiles_k);
+        // cb_expert_offsets is a pre-populated L1 tensor; push 1 page so that
+        // cb_wait_front(cb_expert_offsets, 1) inside Op::impl() can proceed.
+        unified_kernels::setup_sharded_buffer(cb_expert_offsets_setup, 1);
     }
 
 #elif defined(COMPILE_FOR_BRISC)
