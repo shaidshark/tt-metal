@@ -266,9 +266,6 @@ def _run_one_decode_step(
     torch_page_table: torch.Tensor,
 ) -> torch.Tensor:
     """Run one RowBatchedModel decode forward step and return logits on CPU."""
-    dp_factor = mesh_device.shape[1]
-    batches_per_device = USERS_PER_ROW // dp_factor
-
     # Empty KV caches (position 0, no prior context)
     cache_dim = hf_config.kv_lora_rank + hf_config.qk_rope_head_dim
     batch_size = int(position_ids.shape[0])
