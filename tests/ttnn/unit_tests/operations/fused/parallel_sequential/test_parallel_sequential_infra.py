@@ -711,14 +711,17 @@ class TestMustMatchDefines:
             )
 
     def test_present_in_one_phase_only(self):
-        must_match, _ = _codegen._collect_phase_defines(
+        must_match, per_phase = _codegen._collect_phase_defines(
             [
                 {"compute": _ns(defines=[("REDUCE_OP", "0"), ("BCAST_LLKOP", "2")])},
                 {"compute": _ns(defines=[])},
             ],
             "compute",
         )
-        assert {"REDUCE_OP", "BCAST_LLKOP"} <= {n for n, _ in must_match}
+        # REDUCE_OP is must-match; BCAST_LLKOP is per-phase
+        assert {"REDUCE_OP"} <= {n for n, _ in must_match}
+        assert "BCAST_LLKOP" not in {n for n, _ in must_match}
+        assert any("BCAST_LLKOP" in {n for n, _ in defs} for defs in per_phase.values())
 
 
 # ---------------------------------------------------------------------------

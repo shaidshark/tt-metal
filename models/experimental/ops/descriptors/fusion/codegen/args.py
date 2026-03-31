@@ -285,7 +285,7 @@ def _merge_compile_time_args(
 
 # These defines are referenced by LLK headers at include time and cannot
 # vary per-phase.  They MUST have identical values across all fused phases.
-_MUST_MATCH_DEFINES = frozenset({"REDUCE_OP", "REDUCE_DIM", "BCAST_LLKOP", "BCAST_DIM"})
+_MUST_MATCH_DEFINES = frozenset({"REDUCE_OP", "REDUCE_DIM"})
 
 
 def _collect_phase_defines(
