@@ -212,6 +212,7 @@ class DRAMStreamingExpertsMatmulCompressed:
             stacked_block_sizes = []
             stacked_tile_infos = []
 
+            total_iteration = 0
             for ct in cts:
                 shard_assignment = ct.get_assignment_per_shard(dram_cores[bank_idx])
                 block_sizes, tile_infos = _compute_subblock_metadata(
@@ -223,9 +224,11 @@ class DRAMStreamingExpertsMatmulCompressed:
                     cb_in1_base_shifted,
                     max_subblock_bytes_shifted,
                     num_in1_buffers,
+                    start_iteration=total_iteration,
                 )
                 stacked_block_sizes.extend(block_sizes)
                 stacked_tile_infos.extend(tile_infos)
+                total_iteration += per_core_N * num_subblocks_k
 
             per_core_block_sizes[bank_idx] = stacked_block_sizes
             per_core_fmt_pairs[bank_idx] = stacked_tile_infos
