@@ -137,6 +137,8 @@ class WanPipeline(DiffusionPipeline, WanLoraLoaderMixin):
         model_type: str = "t2v",
         vae_dtype: ttnn.DataType = ttnn.bfloat16,
         vae_use_cache: bool = True,
+        target_height: int = 0,
+        target_width: int = 0,
     ):
         super().__init__()
 
@@ -253,6 +255,8 @@ class WanPipeline(DiffusionPipeline, WanLoraLoaderMixin):
             ccl_manager=self.vae_ccl_manager,
             parallel_config=self.vae_parallel_config,
             dtype=vae_dtype,
+            target_height=target_height,
+            target_width=target_width,
         )
 
         if self.dynamic_load:
@@ -303,6 +307,8 @@ class WanPipeline(DiffusionPipeline, WanLoraLoaderMixin):
         is_fsdp=None,
         pipeline_class=None,
         vae_use_cache=None,
+        target_height: int = 0,
+        target_width: int = 0,
     ):
         device_configs = {}
         if ttnn.device.is_blackhole():
@@ -388,6 +394,8 @@ class WanPipeline(DiffusionPipeline, WanLoraLoaderMixin):
             is_fsdp=is_fsdp if is_fsdp is not None else config["is_fsdp"],
             checkpoint_name=checkpoint_name,
             vae_use_cache=vae_use_cache if vae_use_cache is not None else config.get("vae_use_cache", True),
+            target_height=target_height,
+            target_width=target_width,
         )
 
     def _prepare_text_encoder(self):
