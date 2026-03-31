@@ -202,10 +202,11 @@ def dump_lightweight_asserts(
             )
             arguments_and_locals = ""
             top_frame = callstack_data.kernel_callstack_with_message.callstack[0]
-            if len(top_frame.template_parameters) > 0:
+            template_parameters = getattr(top_frame, "template_parameters", [])
+            if len(template_parameters) > 0:
                 arguments_and_locals += "\nTemplate parameters:\n"
-                arguments_and_locals += serialize_variables(top_frame.template_parameters, assert_code)
-                for var in top_frame.template_parameters:
+                arguments_and_locals += serialize_variables(template_parameters, assert_code)
+                for var in template_parameters:
                     if var.name is not None:
                         assert_code = assert_code.replace(var.name, f"[info]{var.name}[/]")
             if len(top_frame.arguments) > 0:

@@ -155,7 +155,19 @@ inline void llk_pack(std::uint32_t tile_index, std::uint32_t output, std::uint32
             pack_src_format[output_id], pack_dst_format[output_id], get_output_face_r_dim(output))),
         "");
 
-    LLK_ASSERT((tile_index < get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>()), "");
+#ifdef ENABLE_LLK_ASSERT
+    const std::uint32_t tile_r_dim = get_output_tile_r_dim(output_id);
+    const std::uint32_t tile_c_dim = get_output_tile_c_dim(output_id);
+
+    if (tile_r_dim * tile_c_dim == 32 * 32) {
+        LLK_ASSERT((tile_index < get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>()), "");
+    } else if (tile_r_dim * tile_c_dim == 32 * 16) {
+        LLK_ASSERT((tile_index < get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x16>()), "");
+    } else if (tile_r_dim * tile_c_dim == 16 * 16) {
+        LLK_ASSERT((tile_index < get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile16x16>()), "");
+    }
+#endif
+
     _llk_pack_<DST_SYNC_MODE, is_fp32_dest_acc_en, untilize>(tile_index, pack_tile_addr);
 }
 
@@ -293,7 +305,27 @@ inline void llk_matmul_pack(
         (are_packers_configured_correctly<PackerProgramType::ProgramByFace>(
             pack_src_format[output_id], pack_dst_format[output_id], get_output_face_r_dim(output))),
         "");
-    LLK_ASSERT(((start_tile_index + ntiles - 1) < get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>()), "");
+#ifdef ENABLE_LLK_ASSERT
+    const std::uint32_t tile_r_dim = get_output_tile_r_dim(output_id);
+    const std::uint32_t tile_c_dim = get_output_tile_c_dim(output_id);
+
+    if (tile_r_dim * tile_c_dim == 32 * 32) {
+        LLK_ASSERT(
+            ((start_tile_index + ntiles - 1) <
+             get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>()),
+            "");
+    } else if (tile_r_dim * tile_c_dim == 32 * 16) {
+        LLK_ASSERT(
+            ((start_tile_index + ntiles - 1) <
+             get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x16>()),
+            "");
+    } else if (tile_r_dim * tile_c_dim == 16 * 16) {
+        LLK_ASSERT(
+            ((start_tile_index + ntiles - 1) <
+             get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile16x16>()),
+            "");
+    }
+#endif
 
     for (uint32_t tile_index = start_tile_index; tile_index < start_tile_index + ntiles; tile_index++) {
         std::uint32_t pack_tile_addr =
