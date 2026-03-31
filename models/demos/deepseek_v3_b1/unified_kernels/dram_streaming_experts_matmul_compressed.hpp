@@ -194,8 +194,9 @@ struct DRAMStreamingExpertsMatmulCompressed {
             constexpr uint32_t extra_blocks_in_flight = 1;
             constexpr uint32_t max_subblock_bytes = CTArgs::cb_in1_size_bytes / num_buffers;
 
-            // cb_in1_base/end are fixed for the lifetime of the kernel
-            cb_reserve_back(CTArgs::cb_in1, CTArgs::subblock_k * (extra_blocks_in_flight + 1));
+            // Physical base/end addresses of cb_in1 — constant across all experts,
+            // used only for manual write-pointer wrap-around detection.
+            // Read BEFORE any cb_reserve_back so we get the true physical base.
             uint32_t cb_in1_base = get_write_ptr(CTArgs::cb_in1);
             uint32_t cb_in1_end = cb_in1_base + CTArgs::cb_in1_size_bytes;
 
@@ -203,22 +204,25 @@ struct DRAMStreamingExpertsMatmulCompressed {
 
             uint32_t global_iter = 0;  // indexes into meta_ptr across all experts
 
+            // How many slots to reserve at the start of each expert.  Clamped to
+            // per_expert_iterations so we never pre-reserve more slots than there
+            // are blocks to fill — preventing dangling reserved slots that would
+            // block the next expert from acquiring its pipeline window.
+            constexpr uint32_t initial_reserve_blocks = (per_expert_iterations >= extra_blocks_in_flight + 1)
+                                                            ? (extra_blocks_in_flight + 1)
+                                                            : per_expert_iterations;
+
             for (uint32_t e = 0; e < CTArgs::selected_experts_k; e++) {
-                // Reset triple-buffer state at the start of each expert so that
-                // the trailing in-flight block from expert e-1 (pushed at the end
-                // of the previous iteration) does not corrupt the trid/free-block
-                // accounting for expert e.
+                // Reset triple-buffer state at the start of each expert.
                 uint32_t num_free_blocks_in_buffer = num_buffers;
                 uint32_t curr_block_trid = 1;
                 uint32_t block_trid_to_wait = 1;
-                uint32_t l1_write_addr_in1 = cb_in1_base;
 
-                if (e > 0) {
-                    // Re-acquire the CB slots consumed by the previous expert's
-                    // trailing flush.  TRISC will have popped them by now since
-                    // the flush cb_push_back happened before this reserve.
-                    cb_reserve_back(CTArgs::cb_in1, CTArgs::subblock_k * (extra_blocks_in_flight + 1));
-                }
+                // Acquire the initial pipeline window for this expert.
+                // Using get_write_ptr after the reserve gives the correct L1 write
+                // address even when the CB has wrapped around from a previous expert.
+                cb_reserve_back(CTArgs::cb_in1, CTArgs::subblock_k * initial_reserve_blocks);
+                uint32_t l1_write_addr_in1 = get_write_ptr(CTArgs::cb_in1);
 
                 // DRAM read address = base + expert_base_offset + within-expert column offset
                 uint32_t dram_read_offset = expert_base_offsets[e] + CTArgs::dram_start_offset;
@@ -246,7 +250,14 @@ struct DRAMStreamingExpertsMatmulCompressed {
                         noc_async_read_barrier_with_trid(block_trid_to_wait);
                         cb_push_back(CTArgs::cb_in1, CTArgs::subblock_k);
                         block_trid_to_wait = block_trid_to_wait == num_buffers ? 1 : (block_trid_to_wait + 1);
-                        cb_reserve_back(CTArgs::cb_in1, CTArgs::subblock_k * (extra_blocks_in_flight + 1));
+                        // Only pre-reserve future pipeline slots when there are more
+                        // iterations to fill them.  On the last iteration of an expert,
+                        // skip the reserve: the trailing flush below will push the final
+                        // in-flight block, leaving no dangling reserved slots for the
+                        // next expert's initial cb_reserve_back to trip over.
+                        if (iter_in_expert < per_expert_iterations - 1) {
+                            cb_reserve_back(CTArgs::cb_in1, CTArgs::subblock_k * (extra_blocks_in_flight + 1));
+                        }
                     } else {
                         num_free_blocks_in_buffer -= 1;
                     }

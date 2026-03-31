@@ -807,6 +807,99 @@ def test_dram_matmul_bspm_cache_roundtrip(device, tmp_path):
     assert passing, f"Cache round-trip PCC too low ({pcc}) — save/load may have re-quantized the data"
 
 
+def test_dram_matmul_experts_compressed_synthetic(device):
+    """Minimal 2-expert DRAMStreamingExpertsMatmulCompressed smoke test (no BSPM files).
+
+    Uses uniform bfloat4_b on a small K=256, N=256 shape with subblock_k=4 so the
+    triple-buffer pipeline wraps several times per expert.  This is the smallest
+    config that exercises the inter-expert CB handoff and will deadlock if the
+    dangling-slot bug (last-iteration cb_reserve_back) is present.
+    """
+    from models.demos.deepseek_v3_b1.micro_ops.dram_streaming_experts_matmul_compressed import (
+        DRAMStreamingExpertsMatmulCompressed,
+    )
+
+    M, K, N = 1, 256, 256
+    num_experts = 2
+    tile_w = 32
+
+    primary_cores_list = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
+    num_banks = len(primary_cores_list)
+
+    n_padded = pad_to_dram_banks(N, tile_w, tile_w * num_banks)
+    per_core_N = n_padded // num_banks
+
+    compute_core_grid = ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(c.x, c.y), ttnn.CoreCoord(c.x, c.y)) for c in primary_cores_list]
+    )
+    dram_grid = ttnn.CoreRangeSet(
+        [
+            ttnn.CoreRange(
+                ttnn.CoreCoord(0, 0),
+                ttnn.CoreCoord(device.dram_grid_size().x - 1, device.dram_grid_size().y - 1),
+            )
+        ]
+    )
+    b_mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.DRAM,
+        ttnn.ShardSpec(dram_grid, [K, per_core_N], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+
+    torch.manual_seed(0)
+    torch_a = torch.randn((M, K), dtype=torch.bfloat16)
+
+    cts = []
+    torch_bs = []
+    Kt = K // tile_w  # 8
+    Nt_per_core = per_core_N // tile_w
+    for _ in range(num_experts):
+        torch_b = torch.randn((K, n_padded)).float()
+        torch_b_shuffled = shuffle_tensor_tiles(torch_b, tile_w, num_banks)
+        # Uniform bfloat4_b assignment (code 1 = bfp4)
+        assignment = np.ones((Kt, n_padded // tile_w), dtype=np.int32)
+        ct = CompressedTensor.from_bspm(torch_b_shuffled, assignment, device=device, memory_config=b_mem_config)
+        cts.append(ct)
+        torch_bs.append(torch_b)
+
+    # subblock_k=4 tiles → 2 subblocks per expert → per_expert_iterations = 2 * per_core_N/tile_w
+    subblock_k = 4
+
+    a_shard_spec = ttnn.ShardSpec(compute_core_grid, [M, K], ttnn.ShardOrientation.ROW_MAJOR)
+    ttnn_a = ttnn.from_torch(
+        torch_a.repeat(num_banks, 1),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, a_shard_spec),
+        tile=ttnn.Tile([M, tile_w]),
+    )
+
+    out_shard_spec = ttnn.ShardSpec(compute_core_grid, [M, per_core_N * num_experts], ttnn.ShardOrientation.ROW_MAJOR)
+    ttnn_output = ttnn.from_torch(
+        torch.zeros((M, n_padded * num_experts), dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, out_shard_spec),
+        tile=ttnn.Tile([M, tile_w]),
+    )
+
+    ttnn_result = DRAMStreamingExpertsMatmulCompressed.op(ttnn_a, cts, ttnn_output, subblock_k=subblock_k)
+    result_torch = ttnn.to_torch(ttnn_result)
+
+    for e in range(num_experts):
+        col_start = e * n_padded
+        col_end = col_start + N
+        expert_out = result_torch[:, col_start:col_end]
+        torch_expected = (torch_a.float() @ torch_bs[e][:, :N]).bfloat16()
+        passing, pcc = comp_pcc(torch_expected, expert_out, 0.90)
+        logger.info(f"Synthetic expert {e} PCC: {pcc}")
+        assert passing, f"Synthetic expert {e} PCC too low: {pcc}"
+
+    logger.info(f"DRAMStreamingExpertsMatmulCompressed synthetic: all {num_experts} experts pass")
+
+
 def test_dram_matmul_bspm_experts_compressed(device):
     """3 BSPM experts via DRAMStreamingExpertsMatmulCompressed (F1b kernel).
 
