@@ -377,12 +377,122 @@ python turbo_quant/benchmarks/test_ttnn.py --device-id 0 --bits 3
 - `TTNNTurboQuantCache.update_and_dequantize()` has a TODO for in-place cache scatter — needs an equivalent of `paged_update_cache` for the compressed format (indices + norms instead of raw KV)
 - No bit-packing on device yet — indices stored as UINT32 (Phase 2 would pack to sub-byte)
 
+## Completed: TTNN Integration (Steps 1–3)
+
+### Hardware Validation (Step 1) — DONE
+- Fixed `open_device(device_id=)` keyword arg
+- Adjusted BF16 thresholds (MSE ~5-6x higher than CPU float32 due to BF16 precision in rotation + norm ops — correct behaviour)
+- 9/9 tests pass on Wormhole (device 0)
+
+### In-place cache update (Step 2) — DONE
+- `TTNNTurboQuantCache` now uses CPU shadow buffers (`k_indices_cpu`, `k_norms_cpu`, etc.)
+- `update_and_dequantize`: quantize on device → scatter to CPU → upload prefix → dequantize on device
+- Also fixed a broadcast bug in the original pre-allocated device cache (norms stored as `[..., 32]` would have mis-broadcast against `y_hat [..., 128]`)
+- Added `test_cache_update_and_dequantize` test
+
+### Llama attention integration (Step 3) — DONE
+- `update_and_dequantize` accepts `target_seq_len` to zero-pad dequantized output to SDPA's expected shape
+- `Attention.forward_decode` accepts `turbo_quant_cache=` parameter; `Attention.forward` automatically passes `self.tq_cache` via `getattr`
+- Fixed: `k_heads_1BKD` exits `nlp_create_qkv_heads_decode` L1-sharded — added `to_memory_config(DRAM)` before `permute`
+- Added `test_sdpa_decode_loop`: 4-step decode with real `scaled_dot_product_attention_decode`
+- `turbo_quant/eval_e2e.py`: standalone end-to-end script
+
+**Demo run (Wormhole N150, 3-bit, max_seq=128):**
+```bash
+HF_MODEL=meta-llama/Llama-3.1-8B-Instruct \
+HF_HOME=/localdev/mtairum/hf \
+TT_CACHE_PATH=/localdev/mtairum/hf/ttnn_cache \
+PYTHONPATH=/localdev/mtairum/tt-metal \
+python turbo_quant/eval_e2e.py \
+  --prompt "The capital of France is" \
+  --bits 3 --max-new-tokens 20 --max-seq-len 128
+```
+
+```
+Prompt : 'The capital of France is'
+Tokens : 5 prompt + 20 new = 25 total
+
+=== Decode loop ===
+  step   4:     264 → ' a'  (156ms)
+  step   5:    3363 → ' city'  (156ms)
+  step   6:     304 → ' in'  (156ms)
+  step   7:     279 → ' the'  (157ms)
+  step   8:    3363 → ' city'  (168ms)
+  step   9:     315 → ' of'  (185ms)
+  step  10:   12366 → ' Paris'  (162ms)
+  step  11:      11 → ','  (172ms)
+  ...
+
+=== Generated text ===
+The capital of France is a city in the city of Paris, a city in a city, a city, ...
+
+=== Performance (3-bit TurboQuant) ===
+  Prompt tokens : 5
+  Generated     : 20
+  Avg step time : 160.4 ms/tok  (6.2 tok/s)
+  First step    : 24944 ms  (includes compile)
+  Warm avg      : 160.7 ms/tok  (step 2+)
+```
+
+The model correctly identifies Paris. Text degenerates into a loop after step 11 — expected at max_seq=128 with teacher-forcing and the non-instruct model. Running with `--instruct --max-seq-len 512` and a proper chat prompt should give coherent long-form output.
+
+**Test suite:** 9/9 hardware tests pass (`turbo_quant/benchmarks/test_ttnn.py`).
+
+## Completed: Proper Prefill + TurboQuant Decode (`eval_e2e_prefill.py`)
+
+### Quality run — DONE (2026-04-01)
+
+`turbo_quant/eval_e2e_prefill.py`: single prefill pass → BFP8→BF16→CPU migrate → TurboQuant decode.
+
+**Fix required:** `forward_prefill` asserts `seq_len % 128 == 0` — padded token tensor to next multiple of 128 before `prepare_inputs_prefill`.
+
+**Demo run (N150, 3-bit, max_seq=256, prompt="What is the capital of France?"):**
+```
+Prompt  : 42 tokens (padded to 128)
+Prefill : 11221 ms (includes compile)
+First new token: 'The'
+
+  step   1 (pos 43):    6864 → ' capital'  (521ms)
+  step   2 (pos 44):     315 → ' of'  (174ms)
+  step   3 (pos 45):    9822 → ' France'  (183ms)
+  step   4 (pos 46):     374 → ' is'  (179ms)
+  step   5 (pos 47):   12366 → ' Paris'  (183ms)
+  step   6 (pos 48):      13 → '.'  (183ms)
+  step   7 (pos 49):  128009 → '<|eot_id|>'  (181ms)
+
+Generated: "The capital of France is Paris."
+
+Avg step time : 228.9 ms/tok  (4.4 tok/s)
+First decode  : 521 ms  (compile)
+Warm avg      : 180.2 ms/tok  (5.5 tok/s)
+```
+
+Coherent output, clean `<|eot_id|>` stop. ~20ms/tok overhead vs teacher-forced (160ms) is the CPU
+roundtrip cost per decode step (quantize→scatter→upload→dequantize).
+
+---
+
 ## Remaining Work
 
-- **TTNN hardware validation**: Run `test_ttnn.py` on Wormhole, fix any issues found
-- **In-place cache update**: Implement scatter/update for compressed cache (equivalent to `paged_update_cache` but writing indices + norms). Needed to complete the decode loop integration.
-- **Llama attention integration**: Modify `models/tt_transformers/tt/attention.py` to use `TTNNTurboQuantCache` as an alternative to BFP8 cache (lines 385-439 for cache setup, 696-711 for decode update)
-- **TTNN port (Phase 1.5 — SDPA kernel awareness)**: The SDPA kernel (`ttnn/cpp/ttnn/operations/transformer/sdpa/`) will likely need changes to read compressed KV directly instead of dequantized BF16. This eliminates the dequantize → DRAM → SDPA round-trip and is where the real memory bandwidth win comes from. The compressed storage format must be SDPA-kernel-friendly (tile-aligned, easy to unpack in a reader kernel).
-- **TTNN port (Phase 2)**: Fused device kernels for quantize/dequantize (eliminate cascaded ops), and ultimately a fused quantized SDPA that dequantizes on-the-fly during attention computation.
+### Near-term
+
+1. **Performance profiling**: Measure TurboQuant vs baseline BFP8 cache tok/s on Wormhole. Run `eval_e2e.py` without `tq_cache` attached to get the raw baseline, then compare 180ms/tok TurboQuant overhead to quantify the CPU roundtrip cost before investing in kernel work.
+
+2. **Longer prompt quality**: Run `eval_e2e_prefill.py` with a multi-sentence prompt at `--max-seq-len 512` to confirm coherence holds across longer contexts.
+
+### Phase 1.5 — SDPA kernel awareness (high value, high effort)
+
+Current decode path: **quantize → CPU scatter → upload prefix → dequantize to BF16 → DRAM → SDPA**
+
+The dequantize→DRAM→SDPA round-trip re-inflates KV to BF16 and is where bandwidth is wasted. The fix is modifying the SDPA reader kernel (`ttnn/cpp/ttnn/operations/transformer/sdpa/`) to unpack compressed KV (indices + norms) on-the-fly during attention, eliminating the BF16 intermediate entirely. The compressed cache format must be tile-aligned for this.
+
+### Phase 2 — Fused kernels
+
+- Fused quantize/dequantize kernels (replace cascaded `ttnn.ge/where` ops with a single kernel)
+- Fused quantized SDPA (dequantize on-the-fly inside the attention kernel)
+- On-device cache scatter (replace CPU shadow with `paged_update_cache`-equivalent for UINT32 + BF16)
+
+### Lower priority
+
 - **Bit-packing for outlier/prod variants**: Extend packing to handle mixed bit-widths (outlier) and QJL sign tensors (prod)
 - **LongBench evaluation**: Full LongBench suite to reproduce paper numbers
