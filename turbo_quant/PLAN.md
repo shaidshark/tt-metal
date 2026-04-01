@@ -522,36 +522,88 @@ Two sub-steps:
 - **Trace result: 71ms/tok** (was 130ms no-trace A2) — ~2.4× faster than A1 baseline (167ms)
   eval_e2e.py: warmup → begin_trace_capture → end_trace_capture → copy_host_to_device + execute_trace per step
 
-**Option B — Fused quantized SDPA reader (maximum performance)**
+---
+
+## Where We Are (2026-04-01)
+
+```
+A0  183ms/tok  baseline (before this branch)
+A1  168ms/tok  indices on device via paged_update_cache
+A2  130ms/tok  norms on device, fixed shapes, no CPU roundtrips
+A2t  71ms/tok  TTNN trace (1 dispatch/step instead of ~3200)
+     33ms/tok  baseline SDPA-only (no TurboQuant)
+```
+
+Remaining 71ms − 33ms = 38ms gap is **compute** (the quantize + dequantize cascade
+itself), not dispatch. Trace already eliminated the dispatch overhead. The next target
+is reducing the number of device ops per decode step.
+
+---
+
+## Next Steps
+
+### B1 — Fused quantize kernel (highest impact on op count)
+
+The quantize path (`_bucketize_on_device`) runs `7 × ttnn.ge + 6 × ttnn.add` per
+coordinate = 13 ops × 32 layers = 416 ops just for the index assignment, plus the
+matmul and norm. A single C++ compute kernel can do the full bucketize + centroid
+gather in one pass, reducing ~20 ops per K/V tensor to 3-4 (matmul → norm → kernel).
+
+Rough scope: one new kernel file (~200 lines RISC-V/SFPU) + TTNN op wrapper.
+Estimated gain: eliminate ~300ms of compute overhead → target ~50ms/tok.
+
+Note: with trace, the 416 bucketize dispatches still execute on device — they're just
+dispatched as a single trace replay rather than 416 Python calls. The ops themselves
+still run sequentially on the device pipeline.
+
+### B2 — Fused dequantize kernel
+
+The dequantize path (`_gather_centroids_from_bf16` + `mul` + `matmul`) is 10 ops per
+K/V per layer = 640 ops for 32 layers. A single kernel does centroid lookup + rescale
++ partial inverse rotation in one tile loop, eliminating the BF16 intermediate
+(`y_hat`) tensor and the `mul` broadcast entirely.
+
+Can share the same SFPU infrastructure as B1. Implement B1 first, then extend.
+
+### B3 — Fused quantized SDPA reader (maximum performance, Option B)
 
 Modify `reader_interleaved.cpp` + `sdpa.cpp` so the SDPA kernel reads compressed KV
-(UINT32 indices + BF16 norms) from DRAM directly, dequantizing on-the-fly without
-any BF16 intermediate tensor in DRAM. This eliminates the separate dequantize pass
-entirely and removes the need for a full-size BF16 KV tensor per decode step.
+(indices BF16 + norms BF16) from DRAM directly, dequantizing on-the-fly without
+a full-size BF16 KV tensor in DRAM. Eliminates the separate dequantize pass entirely.
 
-**SDPA kernel files** (from exploration):
+**SDPA kernel files:**
 - Reader: `ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/reader_interleaved.cpp`
-  - `read_chunk_with_padding()` → fills `c_1` (K) and `c_2` (V) CBs in DRAM tile format
-  - K stored **transposed** in DRAM: `[B, NKH, DHt, Skt]`; V: `[B, NKH, Skt, DHt]`
-- Program factory: `device/sdpa_program_factory.cpp` — sets up CBs, compile/runtime args
-- Dtype check: `device/sdpa_device_operation.cpp:41` — must relax to accept new format
-- Reader kernels are RISC-V dataflow (NOC read/write only, no tensor compute)
-  → decompression compute cannot live in reader alone; requires compute kernel co-operation
+  - `read_chunk_with_padding()` fills `c_1` (K) and `c_2` (V) CBs from DRAM
+  - K stored transposed in DRAM: `[B, NKH, DHt, Skt]`; V: `[B, NKH, Skt, DHt]`
+- Program factory: `device/sdpa_program_factory.cpp` — CBs, compile/runtime args
+- Dtype check: `device/sdpa_device_operation.cpp:41` — relax to accept new format
+- Reader is RISC-V dataflow (no tensor compute) → rotation matmul needs compute kernel
 
-Reader cannot do the rotation matmul (RISC-V, no tensor compute), so Option B requires
-either: (a) a compute preamble kernel that dequantizes a chunk into L1 before SDPA reads it,
-or (b) restructuring to pass compressed data through CBs and dequantize inside `sdpa.cpp`.
+Requires B1/B2 first (reuse fused dequantize logic). Higher engineering complexity.
 
-Option B builds on A2 (reuse the fused dequantize kernel) and is the target for
-production-grade performance. Implement A before B.
+### C — Quality evaluation
 
-### Phase 2 — Lower priority
+Current runs use teacher-forced decode (no free generation during prompt). The
+`eval_e2e_prefill.py` script does real prefill, but hasn't been run since A2.
 
-- Fused quantize kernel (replace cascaded `ttnn.ge/add` ops with a single kernel)
-- On-device cache scatter for prod/outlier variants
-- Bit-packing on device (sub-byte storage for indices)
+- Verify `eval_e2e_prefill.py` works with A2 changes (norms now on device)
+- Run LongBench passkey-retrieval test at 3-bit vs FP16 baseline
+- Measure perplexity on WikiText-2 to quantify quality vs compression tradeoff
 
-### Lower priority
+### D — Memory accounting
 
-- **Bit-packing for outlier/prod variants**: Extend packing to handle mixed bit-widths (outlier) and QJL sign tensors (prod)
-- **LongBench evaluation**: Full LongBench suite to reproduce paper numbers
+Current `max_seq_len=256` uses modest memory. At `max_seq_len=4096`:
+- Indices: 32 layers × 2 (K+V) × [1, 8, 4096, 128] × 2 bytes (BF16) = 512 MB
+- Norms:   32 layers × 2 (K+V) × [1, 8, 4096, 1]   × 2 bytes (BF16) = 4 MB
+- Total TurboQuant: ~516 MB (vs BFP8 standard: ~256 MB at 1 byte/element)
+
+At 3-bit we store 128 BF16 indices per head-dim instead of 128 × 1 byte (BFP8),
+so TurboQuant currently uses 2× more DRAM than standard BFP8. Bit-packing indices
+to 3 bits/element would reduce to 0.375× — 5.3× more compact than BFP8.
+
+### E — Bit-packing (longer term)
+
+Pack 3-bit indices tightly in UINT32 words (10 values/word + 2 spare bits).
+Implement `bitpack.py` on-device equivalent. Requires a custom kernel for
+pack/unpack. Reduces index DRAM footprint from 2 bytes/element to 0.375 bytes.
+Already implemented for CPU in `turbo_quant/bitpack.py`.
