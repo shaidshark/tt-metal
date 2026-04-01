@@ -79,6 +79,34 @@ private:
     std::string previous_value_;
 };
 
+class ScopedPolyNormForwardModeEnv {
+public:
+    explicit ScopedPolyNormForwardModeEnv(const char* mode) {
+        constexpr const char* kEnvName = "TTML_POLYNORM_FW_MODE";
+        const char* previous = std::getenv(kEnvName);
+        if (previous != nullptr) {
+            previous_value_ = std::string(previous);
+        }
+        if (mode == nullptr) {
+            unsetenv(kEnvName);
+        } else {
+            setenv(kEnvName, mode, /*overwrite=*/1);
+        }
+    }
+
+    ~ScopedPolyNormForwardModeEnv() {
+        constexpr const char* kEnvName = "TTML_POLYNORM_FW_MODE";
+        if (previous_value_.empty()) {
+            unsetenv(kEnvName);
+        } else {
+            setenv(kEnvName, previous_value_.c_str(), /*overwrite=*/1);
+        }
+    }
+
+private:
+    std::string previous_value_;
+};
+
 const std::vector<ModelShape>& all_models() {
     static const std::vector<ModelShape> models = {
         // Match reduced block counts as used in the SwiGLU benchmark.
@@ -145,12 +173,14 @@ RunResult run_single_mode(
     const ModelShape& shape,
     const SweepConfig& cfg,
     uint32_t batch_size,
-    const char* mode,
+    const char* fw_mode,
+    const char* bw_mode,
     const tt::tt_metal::distributed::MeshShape& mesh) {
     ttml::autograd::ctx().open_device(mesh);
     auto* const device = &ttml::autograd::ctx().get_device();
     device->clear_program_cache();
-    ScopedPolyNormBackwardModeEnv mode_guard(mode);
+    ScopedPolyNormForwardModeEnv fw_mode_guard(fw_mode);
+    ScopedPolyNormBackwardModeEnv bw_mode_guard(bw_mode);
 
     const uint32_t num_blocks = (cfg.stacked_blocks == 0U) ? shape.num_blocks : cfg.stacked_blocks;
     constexpr uint32_t kSyntheticVocabSize = 96U;
@@ -240,21 +270,33 @@ RunResult run_single_mode(
 struct RowSummary {
     std::string model;
     uint32_t batch = 0;
-    double fused_time_pct = 0.0;
-    double fused_dram_pct = 0.0;
+    double fw_on_bw_off_time_pct = 0.0;
+    double fw_on_bw_off_dram_pct = 0.0;
+    double fw_off_bw_on_time_pct = 0.0;
+    double fw_off_bw_on_dram_pct = 0.0;
+    double fw_on_bw_on_time_pct = 0.0;
+    double fw_on_bw_on_dram_pct = 0.0;
 };
 
 void print_table(const std::vector<RowSummary>& rows) {
     fmt::print("\n");
-    fmt::print("| Model      | Batch | Time Δ (one-kernel) | DRAM Δ (one-kernel) |\n");
-    fmt::print("|------------|-------|---------------------|---------------------|\n");
+    fmt::print(
+        "| Model      | Batch | Time Δ (FWD ON, BW OFF) | DRAM Δ (FWD ON, BW OFF) | Time Δ (FWD OFF, BW ON) | "
+        "DRAM Δ (FWD OFF, BW ON) | Time Δ (FWD ON, BW ON) | DRAM Δ (FWD ON, BW ON) |\n");
+    fmt::print(
+        "|------------|-------|-------------------------|-------------------------|-------------------------|"
+        "-------------------------|------------------------|------------------------|\n");
     for (const auto& row : rows) {
         fmt::print(
-            "| {:<10} | {:>5} | {:>+19.2f}% | {:>+19.2f}% |\n",
+            "| {:<10} | {:>5} | {:>+23.2f}% | {:>+23.2f}% | {:>+23.2f}% | {:>+23.2f}% | {:>+22.2f}% | {:>+22.2f}% |\n",
             row.model,
             row.batch,
-            row.fused_time_pct,
-            row.fused_dram_pct);
+            row.fw_on_bw_off_time_pct,
+            row.fw_on_bw_off_dram_pct,
+            row.fw_off_bw_on_time_pct,
+            row.fw_off_bw_on_dram_pct,
+            row.fw_on_bw_on_time_pct,
+            row.fw_on_bw_on_dram_pct);
     }
 }
 
@@ -288,7 +330,7 @@ int main() {
 
         const tt::tt_metal::distributed::MeshShape mesh(1, 1);
 
-        fmt::print("PolyNorm model-level benchmark (composite vs one-kernel fused backward)\n");
+        fmt::print("PolyNorm model-level benchmark (forward/backward fused ON/OFF vs composite)\n");
         fmt::print(
             "preset models=nanollama3,tinyllama,llama1b batches=4,16,32,64 warmup={} measure={} seq_len={} "
             "stacked_blocks={} runner=Default\n",
@@ -299,7 +341,7 @@ int main() {
                                              : std::to_string(sweep_cfg.stacked_blocks));
         fmt::print(
             "Runs full training-like step: Llama forward + CE loss + backward + AdamW step.\n"
-            "Baseline is composite backward (TTML_POLYNORM_BW_MODE unset).\n");
+            "Baseline sets TTML_POLYNORM_FW_MODE=composite and TTML_POLYNORM_BW_MODE unset.\n");
 
         std::vector<RowSummary> all_rows;
         for (const auto& model : models) {
@@ -308,16 +350,25 @@ int main() {
             }
 
             for (const auto batch_size : sweep_cfg.batch_sizes) {
-                const auto composite = run_single_mode(model, sweep_cfg, batch_size, /*mode=*/nullptr, mesh);
-                const auto fused = run_single_mode(model, sweep_cfg, batch_size, /*mode=*/"fused_partials", mesh);
+                const auto baseline =
+                    run_single_mode(model, sweep_cfg, batch_size, /*fw_mode=*/"composite", /*bw_mode=*/nullptr, mesh);
+                const auto fw_on_bw_off =
+                    run_single_mode(model, sweep_cfg, batch_size, /*fw_mode=*/"fused", /*bw_mode=*/nullptr, mesh);
+                const auto fw_off_bw_on = run_single_mode(
+                    model, sweep_cfg, batch_size, /*fw_mode=*/"composite", /*bw_mode=*/"fused_partials", mesh);
+                const auto fw_on_bw_on = run_single_mode(
+                    model, sweep_cfg, batch_size, /*fw_mode=*/"fused", /*bw_mode=*/"fused_partials", mesh);
 
-                const double b_total = avg(composite.step_times);
-                const double f_total = avg(fused.step_times);
+                const double baseline_time = avg(baseline.step_times);
                 all_rows.push_back(RowSummary{
                     .model = model.name,
                     .batch = batch_size,
-                    .fused_time_pct = pct(f_total, b_total),
-                    .fused_dram_pct = pct(fused.dram_peak_mb, composite.dram_peak_mb),
+                    .fw_on_bw_off_time_pct = pct(avg(fw_on_bw_off.step_times), baseline_time),
+                    .fw_on_bw_off_dram_pct = pct(fw_on_bw_off.dram_peak_mb, baseline.dram_peak_mb),
+                    .fw_off_bw_on_time_pct = pct(avg(fw_off_bw_on.step_times), baseline_time),
+                    .fw_off_bw_on_dram_pct = pct(fw_off_bw_on.dram_peak_mb, baseline.dram_peak_mb),
+                    .fw_on_bw_on_time_pct = pct(avg(fw_on_bw_on.step_times), baseline_time),
+                    .fw_on_bw_on_dram_pct = pct(fw_on_bw_on.dram_peak_mb, baseline.dram_peak_mb),
                 });
             }
         }

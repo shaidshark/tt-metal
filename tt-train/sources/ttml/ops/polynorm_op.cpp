@@ -31,8 +31,6 @@ enum class PolyNorm3ForwardVariant : uint8_t {
     Fused,
     CompositeComparisonOnly,
 };
-// Keep fused as the production default.
-constexpr PolyNorm3ForwardVariant kPolyNorm3ForwardVariant = PolyNorm3ForwardVariant::Fused;
 
 enum class PolyNorm3BackwardVariant : uint8_t {
     Composite,
@@ -50,6 +48,22 @@ PolyNorm3BackwardVariant get_polynorm3_backward_variant() {
         return PolyNorm3BackwardVariant::FusedPartials;
     }
     return PolyNorm3BackwardVariant::Composite;
+}
+
+PolyNorm3ForwardVariant get_polynorm3_forward_variant() {
+    const char* mode = std::getenv("TTML_POLYNORM_FW_MODE");
+    if (mode == nullptr) {
+        return PolyNorm3ForwardVariant::Fused;
+    }
+
+    const std::string_view mode_sv(mode);
+    if (mode_sv == "composite") {
+        return PolyNorm3ForwardVariant::CompositeComparisonOnly;
+    }
+    if (mode_sv == "fused") {
+        return PolyNorm3ForwardVariant::Fused;
+    }
+    return PolyNorm3ForwardVariant::Fused;
 }
 
 void validate_input_shapes(
@@ -302,7 +316,7 @@ autograd::TensorPtr polynorm3(
     const autograd::TensorPtr& weight,
     const autograd::TensorPtr& bias,
     float epsilon) {
-    return polynorm3_impl(tensor, weight, bias, epsilon, kPolyNorm3ForwardVariant);
+    return polynorm3_impl(tensor, weight, bias, epsilon, get_polynorm3_forward_variant());
 }
 
 autograd::TensorPtr polynorm3_composite(

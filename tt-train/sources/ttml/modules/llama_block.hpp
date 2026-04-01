@@ -7,6 +7,7 @@
 #include <optional>
 
 #include "autograd/tensor.hpp"
+#include "modules/dropout_module.hpp"
 #include "modules/grouped_query_attention.hpp"
 #include "modules/linear_module.hpp"
 #include "modules/rms_norm_module.hpp"

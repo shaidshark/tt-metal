@@ -518,70 +518,8 @@ void accumulate_db_for_row() {
     reduce_sum_to_scalar(cb_sum_x2, cb_inv_rms_x);
 }
 
-void drain_db_pass_for_row() {
-    for (uint32_t col = 0; col < num_inner; col += block_size) {
-        cb_wait_front(cb_dL_dout_pass_4, block_size);
-        cb_pop_front(cb_dL_dout_pass_4, block_size);
-    }
-}
-
 void emit_packed_partials_for_row() {
     binary_op_init_common(cb_input_pass_1, cb_input_pass_1, cb_packed_partials_output);
-
-    if constexpr (debug_stage == 1U) {
-        cb_wait_front(cb_sum_scale_1, onetile);
-        cb_wait_front(cb_sum_scale_2, onetile);
-        cb_wait_front(cb_sum_scale_3, onetile);
-        cb_wait_front(cb_inv_rms_x, onetile);
-        cb_wait_front(cb_inv_rms_x2, onetile);
-        cb_wait_front(cb_inv_rms_x3, onetile);
-        cb_wait_front(cb_coeff_1, onetile);
-        cb_wait_front(cb_coeff_2, onetile);
-        cb_wait_front(cb_coeff_3, onetile);
-        cb_wait_front(cb_one, onetile);
-
-        tile_regs_acquire();
-        constexpr uint32_t reg0 = 0U;
-        constexpr uint32_t reg1 = 1U;
-        constexpr uint32_t reg2 = 2U;
-        constexpr uint32_t reg3 = 3U;
-        reconfig_data_format_srca(cb_inv_rms_x);
-        copy_tile_init(cb_inv_rms_x);
-        copy_tile(cb_inv_rms_x, 0, reg0);
-        reconfig_data_format_srca(cb_inv_rms_x2);
-        copy_tile_init(cb_inv_rms_x2);
-        copy_tile(cb_inv_rms_x2, 0, reg1);
-        reconfig_data_format_srca(cb_inv_rms_x3);
-        copy_tile_init(cb_inv_rms_x3);
-        copy_tile(cb_inv_rms_x3, 0, reg2);
-        reconfig_data_format_srca(cb_one);
-        copy_tile_init(cb_one);
-        copy_tile(cb_one, 0, reg3);
-        sub_binary_tile_init();
-        sub_binary_tile(reg3, reg3, reg3);
-        tile_regs_commit();
-
-        cb_reserve_back(cb_packed_partials_output, block_size);
-        tile_regs_wait();
-        pack_reconfig_data_format(cb_packed_partials_output);
-        pack_tile(reg0, cb_packed_partials_output);
-        pack_tile(reg1, cb_packed_partials_output);
-        pack_tile(reg2, cb_packed_partials_output);
-        pack_tile(reg3, cb_packed_partials_output);
-        tile_regs_release();
-        cb_push_back(cb_packed_partials_output, block_size);
-
-        cb_pop_front(cb_sum_scale_1, onetile);
-        cb_pop_front(cb_sum_scale_2, onetile);
-        cb_pop_front(cb_sum_scale_3, onetile);
-        cb_pop_front(cb_inv_rms_x, onetile);
-        cb_pop_front(cb_inv_rms_x2, onetile);
-        cb_pop_front(cb_inv_rms_x3, onetile);
-        cb_pop_front(cb_coeff_1, onetile);
-        cb_pop_front(cb_coeff_2, onetile);
-        cb_pop_front(cb_coeff_3, onetile);
-        return;
-    }
 
     cb_wait_front(cb_sum_scale_1, onetile);
     cb_wait_front(cb_sum_scale_2, onetile);
@@ -731,14 +669,12 @@ void emit_output_for_row() {
         cb_pop_front(cb_dL_dout_pass_4, block_size);
     }
 
-    if constexpr (debug_stage != 1U) {
-        cb_pop_front(cb_inv_rms_x, onetile);
-        cb_pop_front(cb_inv_rms_x2, onetile);
-        cb_pop_front(cb_inv_rms_x3, onetile);
-        cb_pop_front(cb_coeff_1, onetile);
-        cb_pop_front(cb_coeff_2, onetile);
-        cb_pop_front(cb_coeff_3, onetile);
-    }
+    cb_pop_front(cb_inv_rms_x, onetile);
+    cb_pop_front(cb_inv_rms_x2, onetile);
+    cb_pop_front(cb_inv_rms_x3, onetile);
+    cb_pop_front(cb_coeff_1, onetile);
+    cb_pop_front(cb_coeff_2, onetile);
+    cb_pop_front(cb_coeff_3, onetile);
 }
 
 void kernel_main() {
@@ -775,11 +711,7 @@ void kernel_main() {
         accumulate_dw1_for_row();
         accumulate_dw0_for_row();
         emit_output_for_row();
-        if constexpr (debug_stage == 1U) {
-            drain_db_pass_for_row();
-        } else {
-            accumulate_db_for_row();
-        }
+        accumulate_db_for_row();
         emit_packed_partials_for_row();
     }
 

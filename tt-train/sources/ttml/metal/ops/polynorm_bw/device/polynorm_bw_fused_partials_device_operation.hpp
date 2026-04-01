@@ -4,8 +4,6 @@
 
 #pragma once
 
-#include <cstdint>
-
 #include "metal/ttnn_all_includes.hpp"
 #include "polynorm_bw_fused_partials_device_operation_types.hpp"
 #include "polynorm_bw_fused_partials_program_factory.hpp"
@@ -39,7 +37,6 @@ ttml::metal::ops::polynorm_bw::device::fused_partials::PolyNormBackwardFusedPart
         float w2,
         float epsilon = 1e-5F,
         const std::optional<ttnn::Tensor>& preallocated_dL_dx = std::nullopt,
-        const std::optional<ttnn::Tensor>& preallocated_packed_partials = std::nullopt,
-        uint32_t debug_stage = 0U);
+        const std::optional<ttnn::Tensor>& preallocated_packed_partials = std::nullopt);
 
 }  // namespace ttnn::prim

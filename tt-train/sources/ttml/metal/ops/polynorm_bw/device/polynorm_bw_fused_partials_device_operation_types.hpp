@@ -4,8 +4,6 @@
 
 #pragma once
 
-#include <cstdint>
-
 #include "metal/ttnn_all_includes.hpp"
 
 namespace ttml::metal::ops::polynorm_bw::device::fused_partials {
@@ -15,7 +13,6 @@ struct operation_attributes_t {
     float w0{0.0F};
     float w1{0.0F};
     float w2{0.0F};
-    uint32_t debug_stage{0U};
 };
 
 struct tensor_args_t {

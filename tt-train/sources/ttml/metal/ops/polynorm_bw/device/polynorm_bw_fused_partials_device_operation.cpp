@@ -123,8 +123,7 @@ ttml::metal::ops::polynorm_bw::device::fused_partials::PolyNormBackwardFusedPart
         float w2,
         float epsilon,
         const std::optional<ttnn::Tensor>& preallocated_dL_dx,
-        const std::optional<ttnn::Tensor>& preallocated_packed_partials,
-        uint32_t debug_stage) {
+        const std::optional<ttnn::Tensor>& preallocated_packed_partials) {
     using OperationType =
         ttml::metal::ops::polynorm_bw::device::fused_partials::PolyNormBackwardFusedPartialsDeviceOperation;
 
@@ -133,7 +132,6 @@ ttml::metal::ops::polynorm_bw::device::fused_partials::PolyNormBackwardFusedPart
         .w0 = w0,
         .w1 = w1,
         .w2 = w2,
-        .debug_stage = debug_stage,
     };
     const auto tensor_args = OperationType::tensor_args_t{
         .input = input_tensor,
