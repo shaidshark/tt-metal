@@ -139,13 +139,17 @@ class DeepseekV3ForCausalLM(DeepseekGenerator):
                 sample_on_device=sample_on_device,
                 return_last_hidden=False,
             )
-
+            logger.info(f"prefill_forward prefill_logits shape: {prefill_logits.shape}")
             if sample_on_device:
+                logger.info(f"prefill_forward slice last token logits")
                 prefill_logits = self._slice_last_token_logits(prefill_logits, prompt_len, expand_to_batch=True)
+                logger.info(f"prefill_forward sample tokens device")
                 prefill_logits_sampled_device = self._sample_tokens_device(prefill_logits, user_slots=[user_id])
+                logger.info(f"prefill_forward tokens from device")
                 prefill_logits_sampled_host = self._tokens_from_device(
                     prefill_logits_sampled_device, self.mesh_device, batch_size_per_row=1
                 )
+                logger.info(f"prefill_forward tokens from device shape: {prefill_logits_sampled_host.shape}")
                 # Device-sampling path emits token ids.
                 user_output = prefill_logits_sampled_host[0].to(torch.int64)
             else:
@@ -197,7 +201,9 @@ class DeepseekV3ForCausalLM(DeepseekGenerator):
         )
 
         if sample_on_device:
-            decode_output = self._sample_tokens_device(decode_step_output, enable_trace=enable_trace)
+            decode_output = self._sample_tokens_device(
+                decode_step_output, enable_trace=enable_trace, warmup_model_sampling_module=False
+            )
             if read_from_device:
                 decode_output = self._tokens_from_device(
                     decode_output, self.mesh_device, batch_size_per_row=self.batch_size_per_row

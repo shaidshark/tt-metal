@@ -207,6 +207,9 @@ class DeepseekGenerator(WarmupForwardMixin):
         # Tokenizer is optional; caller can pass a tokenizer or handle failure.
         self.tokenizer = tokenizer
 
+        self.hf_config.num_hidden_layers = 5
+        logger.info(f"num_hidden_layers: {self.hf_config.num_hidden_layers}")
+
         # Runtime helpers
         self.ccl = CCL(mesh_device)
         mesh_shape = list(mesh_device.shape)
@@ -749,11 +752,17 @@ class DeepseekGenerator(WarmupForwardMixin):
         self.sampling_generator.reset_output_state(torch.zeros((batch_size_per_row, 1), dtype=torch.int64))
 
     def _sample_tokens_device(
-        self, logits: ttnn.Tensor, enable_trace: bool = False, user_slots: list[int] | None = None
+        self,
+        logits: ttnn.Tensor,
+        enable_trace: bool = False,
+        user_slots: list[int] | None = None,
+        warmup_model_sampling_module: bool = True,
     ) -> ttnn.Tensor:
         self.sampling_generator.seed_manager.get_new_values(user_slots)
         self.sampling_generator.enable_internal_trace = enable_trace
-        tt_out = self.sampling_generator.sample(logits, enable_trace=enable_trace)
+        tt_out = self.sampling_generator.sample(
+            logits, enable_trace=enable_trace, warmup_model_sampling_module=warmup_model_sampling_module
+        )
 
         if isinstance(tt_out, tuple):
             tt_tokens, tt_log_probs = tt_out
@@ -765,10 +774,12 @@ class DeepseekGenerator(WarmupForwardMixin):
         return tt_out
 
     def _tokens_from_device(self, tt_out_tok, mesh_device, batch_size_per_row=USERS_PER_ROW) -> torch.Tensor:
+        logger.info(f"before to_torch tt_out_tok shape: {tt_out_tok.shape}")
         composed = ttnn.to_torch(
             tt_out_tok,
             mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(1, -1), mesh_shape=tuple(mesh_device.shape)),
         )
+        logger.info(f"after to_torch composed shape: {composed.shape}")
         if composed.ndim == 4:
             if tt_out_tok.shape[-2] == batch_size_per_row:
                 tokens = composed[:, :, :, 0]
@@ -1983,12 +1994,16 @@ class DeepseekGenerator(WarmupForwardMixin):
                             gen_idx=gen_idx,
                             enable_trace=self.enable_trace,
                             sample_on_device=self.sample_on_device,
+                            warmup_model_decode=True,
                         )
                         profiler.end(f"decode_time_{gen_idx}")
                         decode_step_idx = gen_idx + 1
                         decode_forward_passes += 1
                         self.ccl.reset_sem_counters()
                         if self.sample_on_device:
+                            logger.info(
+                                f"Sampling on device for decode step {gen_idx}, decode logits shape: {decode_logits.shape}"
+                            )
                             pred_tokens_device = self._sample_tokens_device(
                                 decode_logits, enable_trace=self.enable_trace
                             )
@@ -2627,18 +2642,20 @@ class DeepseekGenerator(WarmupForwardMixin):
         positions: torch.Tensor,
         batch_size_per_row: int,
         page_tables: torch.Tensor | None = None,
+        warmup_model_decode: bool = False,
     ) -> None:
         """Allocate persistent inputs, capture trace for one decode iteration, and store trace state."""
         assert self._trace_id is None, "Trace already captured"
 
-        # 1) Warm-up compile run (no trace) to keep compilation out of capture
-        logger.info("Running warm-up decode step (no trace)...")
-        if self.signpost:
-            signpost(header="decode_warmup")
-        _ = self._decode_step(init_tokens, positions, page_tables=page_tables, sample_on_device=False)
-        ttnn.synchronize_device(self.mesh_device)
-        if self.signpost:
-            signpost(header="decode_warmup")
+        if warmup_model_decode:
+            # 1) Warm-up compile run (no trace) to keep compilation out of capture
+            logger.info("Running warm-up decode step (no trace)...")
+            if self.signpost:
+                signpost(header="decode_warmup")
+            _ = self._decode_step(init_tokens, positions, page_tables=page_tables, sample_on_device=False)
+            ttnn.synchronize_device(self.mesh_device)
+            if self.signpost:
+                signpost(header="decode_warmup")
 
         # 2) Allocate persistent device inputs
         self._trace_tokens = self._tt_from_tokens_step(init_tokens)
@@ -2693,6 +2710,7 @@ class DeepseekGenerator(WarmupForwardMixin):
         page_table: torch.Tensor | None = None,
         kv_cache: None = None,
         sample_on_device: bool = False,
+        warmup_model_decode: bool = False,
     ) -> ttnn.Tensor | torch.Tensor:
         # vLLM does not pass enable_trace param while initializing the model.
         # vLLM sets it in decode/prefill calls only, so we need to set it here too.
@@ -2703,7 +2721,7 @@ class DeepseekGenerator(WarmupForwardMixin):
         else:
             # Capture trace and return trace output
             if self._trace_id is None:
-                self._capture_decode_trace(tokens, start_pos, batch_size_per_row, page_table)
+                self._capture_decode_trace(tokens, start_pos, batch_size_per_row, page_table, warmup_model_decode)
                 # First call: return the captured run's output
                 assert self._trace_output is not None
 
@@ -2800,6 +2818,73 @@ class DeepseekGenerator(WarmupForwardMixin):
     def warmup_model_prefill(self, kv_cache, enable_trace, can_sample_on_device, non_greedy_decoding_on_device) -> None:
         logger.warning("Warmup model prefill not implemented for DeepseekGenerator")
         logger.warning("Tracing in prefill mode is not supported for DeepseekGenerator")
+
+    def warmup_sampling_module(self, max_batch_size):
+        self._validate_and_initialize_sampling(
+            sampling_params=None, sample_on_device=True, enable_trace=False, enable_mtp=False
+        )
+        batch_size = min(int(max_batch_size), USERS_PER_ROW * int(self.mesh_device.shape[0]))
+
+        vocab_size = int(self.hf_config.vocab_size)
+        padded_vocab_size = int(getattr(self.sampling_generator.args, "padded_vocab_size", vocab_size))
+
+        logits_host = torch.zeros(1, 1, batch_size, padded_vocab_size, dtype=torch.float32)
+
+        logits = ttnn.from_torch(
+            logits_host,
+            device=self.mesh_device,
+            mesh_mapper=ttnn.ShardTensor2dMesh(
+                self.mesh_device,
+                dims=(-2, -1),
+                mesh_shape=tuple(self.mesh_device.shape),
+            ),
+            dtype=ttnn.bfloat16,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            layout=ttnn.TILE_LAYOUT,
+        )
+
+        tt_warmup_out = self.sampling_generator.warmup_sampling_module(logits)
+        if isinstance(tt_warmup_out, tuple):
+            tt_warmup_tokens, tt_warmup_log_probs = tt_warmup_out
+            ttnn.deallocate(tt_warmup_tokens)
+            if tt_warmup_log_probs is not None:
+                ttnn.deallocate(tt_warmup_log_probs)
+        elif tt_warmup_out is not None:
+            ttnn.deallocate(tt_warmup_out)
+        ttnn.deallocate(logits)
+
+    def warmup_model_decode(
+        self,
+        kv_cache,
+        enable_trace,
+        max_batch_size,
+        num_blocks,
+        can_sample_on_device,
+        non_greedy_decoding_on_device,
+    ):
+        logger.warning("Warmup model decode for DeepseekGenerator")
+
+        super().warmup_model_decode(
+            kv_cache,
+            enable_trace=False,
+            max_batch_size=max_batch_size,
+            num_blocks=num_blocks,
+            can_sample_on_device=False,
+            non_greedy_decoding_on_device=False,
+        )
+        self.warmup_sampling_module(max_batch_size)
+
+        if enable_trace:
+            # During trace capture warmup, avoid non-greedy sampling configs (penalties/log_probs)
+            # because those paths can perform writes that are not trace-capture safe.
+            super().warmup_model_decode(
+                kv_cache,
+                enable_trace,
+                max_batch_size,
+                num_blocks,
+                can_sample_on_device,
+                False,
+            )
 
     def get_kv_cache(self):
         assert self.model_state is not None, "Model state is not initialized"
