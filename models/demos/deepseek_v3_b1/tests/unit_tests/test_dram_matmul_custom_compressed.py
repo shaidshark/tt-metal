@@ -888,10 +888,20 @@ def test_dram_matmul_experts_compressed_synthetic(device):
     ttnn_result = DRAMStreamingExpertsMatmulCompressed.op(ttnn_a, cts, ttnn_output, subblock_k=subblock_k)
     result_torch = ttnn.to_torch(ttnn_result)
 
+    # The output is WIDTH_SHARDED with each core's shard holding per_core_N * num_experts
+    # elements in expert-outer order: [E0 tiles, E1 tiles, ...] per core.  After assembly
+    # the columns are interleaved by core:
+    #   core k: cols [k*per_core_N*num_experts : (k+1)*per_core_N*num_experts]
+    #     expert e: cols [k*per_core_N*num_experts + e*per_core_N : ... + (e+1)*per_core_N]
+    # De-interleave: gather each expert's tiles from all cores.
+    per_core_N_total = per_core_N * num_experts
     for e in range(num_experts):
-        col_start = e * n_padded
-        col_end = col_start + N
-        expert_out = result_torch[:, col_start:col_end]
+        expert_parts = []
+        for k in range(num_banks):
+            col_start = k * per_core_N_total + e * per_core_N
+            col_end = col_start + per_core_N
+            expert_parts.append(result_torch[:, col_start:col_end])
+        expert_out = torch.cat(expert_parts, dim=1)[:, :N]
         torch_expected = (torch_a.float() @ torch_bs[e][:, :N]).bfloat16()
         passing, pcc = comp_pcc(torch_expected, expert_out, 0.90)
         logger.info(f"Synthetic expert {e} PCC: {pcc}")
@@ -1017,11 +1027,16 @@ def test_dram_matmul_bspm_experts_compressed(device):
     ttnn_result = DRAMStreamingExpertsMatmulCompressed.op(ttnn_a, cts, ttnn_output, subblock_k=subblock_k)
     result_torch = ttnn.to_torch(ttnn_result)  # [M, num_experts * n_padded]
 
-    # Compare each expert's output slice against single-expert golden
+    # De-interleave: each core's shard holds per_core_N * num_experts columns in expert-outer
+    # order ([E0 tiles, E1 tiles, ...]).  Gather each expert's tiles from all cores.
+    per_core_N_total = per_core_N * num_experts
     for e in range(num_experts):
-        col_start = e * n_padded
-        col_end = col_start + N
-        expert_out = result_torch[:, col_start:col_end]
+        expert_parts = []
+        for k in range(num_banks):
+            col_start = k * per_core_N_total + e * per_core_N
+            col_end = col_start + per_core_N
+            expert_parts.append(result_torch[:, col_start:col_end])
+        expert_out = torch.cat(expert_parts, dim=1)[:, :N]
 
         torch_expected = (torch_a.float() @ torch_bs[e][:, :N]).bfloat16()
 
