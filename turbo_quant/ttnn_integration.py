@@ -347,10 +347,10 @@ def _dequantize_from_bf16_indices(
 class TTNNTurboQuantCache:
     """On-device TurboQuant KV cache for use in TTNN Llama attention.
 
-    Phase 1.5-A1: indices live on device (BF16); norms stay in CPU (tiny).
-    - Indices scattered with paged_update_cache — no host↔device transfer per step.
-    - Norms uploaded as a small prefix slice (~1 KB/layer); negligible bandwidth.
-    - Dequantize still uses cascaded TTNN ops (Phase 1.5-A2 will fuse these).
+    Phase 1.5-A2: indices AND norms live on device (BF16); no host↔device per step.
+    - Indices scattered with paged_update_cache using update_idxs_tensor= (device tensor).
+    - Norms scattered identically — no to_torch / from_torch in the decode hot path.
+    - All shapes are fixed (full max_seq_padded cache) → TTNN trace-compatible.
 
     Usage in Llama attention:
         # Setup (once per model load)
@@ -386,17 +386,19 @@ class TTNNTurboQuantCache:
         self.setup = TTNNTurboQuantSetup(device, head_dim=head_dim, bits=bits, seed=seed)
 
         # ------------------------------------------------------------------ #
-        # On-device index cache (Phase 1.5-A1)                               #
+        # On-device index + norm cache (Phase 1.5-A2)                        #
         # Indices stored as BF16: values 0..2^bits-1 are exactly representable
         # in BF16, so no precision is lost vs uint32.  BF16 allows scatter via
         # paged_update_cache (UINT32 scatter is not yet supported).
         #
-        # Norms kept in CPU — shape [batch, kv_heads, max_seq, 1] is small:
-        # 32 layers × [1, 8, 256, 1] × 4 bytes = 262 KB total.  We upload the
-        # valid prefix ([0..current_pos]) as a from_torch each step; at
-        # max_seq=256 this is ≤ 1 KB/layer — negligible vs the indices.
+        # Norms also on device as BF16 [batch, kv_heads, max_seq_padded, 1].
+        # Both indices and norms are scattered with paged_update_cache using
+        # update_idxs_tensor= (device tensor), making all ops trace-compatible:
+        # no to_torch / from_torch calls in the decode hot path.
         # ------------------------------------------------------------------ #
         max_seq_padded = ((max_seq_len + 31) // 32) * 32
+        self.max_seq_padded = max_seq_padded
+
         zero_idx = torch.zeros(max_batch_size, num_kv_heads, max_seq_padded, head_dim, dtype=torch.bfloat16)
         self.k_indices_dev = [
             ttnn.from_torch(
@@ -420,12 +422,28 @@ class TTNNTurboQuantCache:
         ]
         del zero_idx
 
-        self.k_norms_cpu = [
-            torch.zeros(max_batch_size, num_kv_heads, max_seq_len, 1, dtype=torch.float32) for _ in range(num_layers)
+        zero_norms = torch.zeros(max_batch_size, num_kv_heads, max_seq_padded, 1, dtype=torch.bfloat16)
+        self.k_norms_dev = [
+            ttnn.from_torch(
+                zero_norms,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            for _ in range(num_layers)
         ]
-        self.v_norms_cpu = [
-            torch.zeros(max_batch_size, num_kv_heads, max_seq_len, 1, dtype=torch.float32) for _ in range(num_layers)
+        self.v_norms_dev = [
+            ttnn.from_torch(
+                zero_norms,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            for _ in range(num_layers)
         ]
+        del zero_norms
 
     def quantize(self, x: "ttnn.Tensor") -> tuple["ttnn.Tensor", "ttnn.Tensor"]:
         """Quantize a KV tensor on device.
@@ -446,144 +464,131 @@ class TTNNTurboQuantCache:
         k_heads: "ttnn.Tensor",
         v_heads: "ttnn.Tensor",
         layer_idx: int,
-        current_pos: int,
+        current_pos,
         target_seq_len: int = None,
     ) -> tuple["ttnn.Tensor", "ttnn.Tensor"]:
-        """Quantize new K/V tokens, scatter into on-device cache, dequantize prefix.
+        """Quantize new K/V tokens, scatter into on-device cache, dequantize full cache.
 
-        Phase 1.5-A1 flow (no CPU roundtrip for indices):
+        Phase 1.5-A2 flow (all ops on device — trace-compatible):
           1. Quantize new token on device → indices_bf16 [1,H,1,D], norms_bf16 [1,H,1,1].
-          2. Scatter indices into device cache via paged_update_cache (no to_torch).
-             Pull norms to CPU (8 floats) and scatter into norm CPU buffer.
-          3. Upload norm prefix (CPU→device, ≤1 KB/layer).
-             Slice index prefix from device cache (no copy — view).
-          4. Dequantize on device; zero-pad to target_seq_len if provided.
+          2. Scatter indices and norms into device cache via paged_update_cache
+             using update_idxs_tensor= (device int32 tensor) — no to_torch calls.
+          3. Dequantize the full fixed-size cache k_indices_dev / k_norms_dev directly.
+             Output shape [1, H, max_seq_padded, D] is constant → trace-compatible.
 
         Args:
             k_heads: New key states [batch, kv_heads, 1, head_dim] BF16 on device.
             v_heads: New value states [batch, kv_heads, 1, head_dim] BF16 on device.
             layer_idx: Transformer layer index.
-            current_pos: Current sequence position (0-indexed).
-            target_seq_len: If set, pad dequantized output to this seq length.
+            current_pos: Current sequence position — Python int OR TTNN int32 device tensor.
+                         Pass a device tensor for trace-compatible execution.
+            target_seq_len: Ignored (output is always max_seq_padded). Kept for API compat.
 
         Returns:
-            (k_dequant, v_dequant): BF16 [batch, heads, seq, head_dim] on device.
+            (k_dequant, v_dequant): BF16 [batch, heads, max_seq_padded, head_dim] on device.
         """
-        # Step 1: Quantize new token on device.
-        k_idx_bf16, k_norms_dev = self.quantize(k_heads)  # [batch,H,1,D] BF16
-        v_idx_bf16, v_norms_dev = self.quantize(v_heads)
+        # Resolve current_pos to a device tensor for paged_update_cache.
+        # If caller passes a Python int (non-trace path / tests), wrap it here.
+        if isinstance(current_pos, int):
+            pos_tt = ttnn.from_torch(
+                torch.tensor([current_pos], dtype=torch.int32),
+                device=self.device,
+                dtype=ttnn.int32,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            _own_pos_tt = True
+        else:
+            pos_tt = current_pos
+            _own_pos_tt = False
 
-        # Step 2a: Scatter indices on device — no host transfer.
-        # paged_update_cache API: input [1, B, 1[32], head_dim] height-sharded on B cores,
-        # cache [B, 1, kv_len, head_dim], update_idxs length B.
-        # For batch=1: B=1.  Permute from [batch, H, 1, D] → [1, batch, H, D] so
-        # padded_shape()[1] = batch = 1 = len(update_idxs).
-        # Input must be sharded (L1, HEIGHT_SHARDED) — shard on 1 core.
+        # Step 1: Quantize new token on device.
+        k_idx_bf16, k_norms_new = self.quantize(k_heads)  # [batch,H,1,D], [batch,H,1,1] BF16
+        v_idx_bf16, v_norms_new = self.quantize(v_heads)
+
+        # Step 2: Scatter indices and norms on device — no host transfer.
+        # paged_update_cache requires:
+        #   cache  [batch, heads, max_seq_padded, dim]
+        #   input  [1, batch, heads_padded_to_32, dim]  HEIGHT_SHARDED L1 on 1 core
+        # Permute from [batch, H, 1, dim] → [1, batch, H, dim].
+        _shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+
+        # 2a: Scatter indices.
         k_idx_scatter = ttnn.permute(k_idx_bf16, (2, 0, 1, 3))  # [1, 1, H, D]
         v_idx_scatter = ttnn.permute(v_idx_bf16, (2, 0, 1, 3))
         ttnn.deallocate(k_idx_bf16)
         ttnn.deallocate(v_idx_bf16)
 
-        # Shard on a single L1 core.  Padded shape [1, 1, 32, D] → 2D view [32, D].
-        _shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
-        _shard_spec = ttnn.ShardSpec(_shard_grid, [32, self.head_dim], ttnn.ShardOrientation.ROW_MAJOR)
-        _shard_mem = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, _shard_spec)
+        _shard_spec_idx = ttnn.ShardSpec(_shard_grid, [32, self.head_dim], ttnn.ShardOrientation.ROW_MAJOR)
+        _shard_mem_idx = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, _shard_spec_idx)
 
-        k_idx_sharded = ttnn.to_memory_config(k_idx_scatter, _shard_mem)
-        v_idx_sharded = ttnn.to_memory_config(v_idx_scatter, _shard_mem)
+        k_idx_sharded = ttnn.to_memory_config(k_idx_scatter, _shard_mem_idx)
+        v_idx_sharded = ttnn.to_memory_config(v_idx_scatter, _shard_mem_idx)
         ttnn.deallocate(k_idx_scatter)
         ttnn.deallocate(v_idx_scatter)
 
         ttnn.experimental.paged_update_cache(
             self.k_indices_dev[layer_idx],
             k_idx_sharded,
-            update_idxs=[current_pos],
+            update_idxs_tensor=pos_tt,
         )
         ttnn.experimental.paged_update_cache(
             self.v_indices_dev[layer_idx],
             v_idx_sharded,
-            update_idxs=[current_pos],
+            update_idxs_tensor=pos_tt,
         )
         ttnn.deallocate(k_idx_sharded)
         ttnn.deallocate(v_idx_sharded)
 
-        # Step 2b: Pull norms to CPU (8 floats/layer — negligible) and scatter.
-        # Norms shape is [1,H,1,1]; TILE_LAYOUT pads last dim to 32, so take [:1].
-        k_norms_cpu_new = ttnn.to_torch(k_norms_dev)[:, :, :, :1].float()
-        v_norms_cpu_new = ttnn.to_torch(v_norms_dev)[:, :, :, :1].float()
-        ttnn.deallocate(k_norms_dev)
-        ttnn.deallocate(v_norms_dev)
-        self.k_norms_cpu[layer_idx][:, :, current_pos : current_pos + 1, :] = k_norms_cpu_new
-        self.v_norms_cpu[layer_idx][:, :, current_pos : current_pos + 1, :] = v_norms_cpu_new
+        # 2b: Scatter norms.
+        # norms shape [batch, H, 1, 1] → permute → [1, batch, H, 1]; shard_shape [32, 32].
+        k_norms_scatter = ttnn.permute(k_norms_new, (2, 0, 1, 3))  # [1, 1, H, 1]
+        v_norms_scatter = ttnn.permute(v_norms_new, (2, 0, 1, 3))
+        ttnn.deallocate(k_norms_new)
+        ttnn.deallocate(v_norms_new)
 
-        # Step 3: Prepare prefix tensors for dequantize.
-        seq_len = current_pos + 1
-        seq_padded = ((seq_len + 31) // 32) * 32
-
-        # Slice index prefix from device cache (indices_dev is [1,H,max_seq_padded,D]).
-        k_idx_prefix = ttnn.slice(
-            self.k_indices_dev[layer_idx],
-            (0, 0, 0, 0),
-            (self.max_batch_size, self.num_kv_heads, seq_padded, self.head_dim),
-        )
-        v_idx_prefix = ttnn.slice(
-            self.v_indices_dev[layer_idx],
-            (0, 0, 0, 0),
-            (self.max_batch_size, self.num_kv_heads, seq_padded, self.head_dim),
+        _shard_spec_norms = ttnn.ShardSpec(_shard_grid, [32, 32], ttnn.ShardOrientation.ROW_MAJOR)
+        _shard_mem_norms = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, _shard_spec_norms
         )
 
-        # Upload norm prefix from CPU (small: seq_padded × H × 1 × 2 bytes ≤ 1 KB).
-        k_norms_full = ttnn.from_torch(
-            self.k_norms_cpu[layer_idx][:, :, :seq_padded, :].to(torch.bfloat16),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.device,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        k_norms_sharded = ttnn.to_memory_config(k_norms_scatter, _shard_mem_norms)
+        v_norms_sharded = ttnn.to_memory_config(v_norms_scatter, _shard_mem_norms)
+        ttnn.deallocate(k_norms_scatter)
+        ttnn.deallocate(v_norms_scatter)
+
+        ttnn.experimental.paged_update_cache(
+            self.k_norms_dev[layer_idx],
+            k_norms_sharded,
+            update_idxs_tensor=pos_tt,
         )
-        v_norms_full = ttnn.from_torch(
-            self.v_norms_cpu[layer_idx][:, :, :seq_padded, :].to(torch.bfloat16),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.device,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        ttnn.experimental.paged_update_cache(
+            self.v_norms_dev[layer_idx],
+            v_norms_sharded,
+            update_idxs_tensor=pos_tt,
         )
+        ttnn.deallocate(k_norms_sharded)
+        ttnn.deallocate(v_norms_sharded)
 
-        # Step 4: Dequantize using BF16 indices (skip uint32 typecast inside gather).
-        k_dequant = _dequantize_from_bf16_indices(k_idx_prefix, k_norms_full, self.setup)
-        v_dequant = _dequantize_from_bf16_indices(v_idx_prefix, v_norms_full, self.setup)
+        if _own_pos_tt:
+            ttnn.deallocate(pos_tt)
 
-        ttnn.deallocate(k_idx_prefix)
-        ttnn.deallocate(k_norms_full)
-        ttnn.deallocate(v_idx_prefix)
-        ttnn.deallocate(v_norms_full)
-
-        # Step 5: Zero-pad to target_seq_len if SDPA expects a fixed shape.
-        if target_seq_len is not None:
-            target_seq_padded = ((target_seq_len + 31) // 32) * 32
-            if target_seq_padded > seq_padded:
-                shape = k_dequant.shape
-                pad_len = target_seq_padded - seq_padded
-                pad_shape = (shape[0], shape[1], pad_len, shape[3])
-                zeros = ttnn.from_torch(
-                    torch.zeros(pad_shape, dtype=torch.bfloat16),
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=self.device,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                )
-                k_padded = ttnn.concat([k_dequant, zeros], dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                v_padded = ttnn.concat([v_dequant, zeros], dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                ttnn.deallocate(k_dequant)
-                ttnn.deallocate(v_dequant)
-                ttnn.deallocate(zeros)
-                return k_padded, v_padded
+        # Step 3: Dequantize the full fixed-size cache directly.
+        # No ttnn.slice — shapes are constant → trace-compatible.
+        # k_indices_dev[l]: [1, H, max_seq_padded, D]
+        # k_norms_dev[l]:   [1, H, max_seq_padded, 1]  (broadcasts over D in mul)
+        k_dequant = _dequantize_from_bf16_indices(
+            self.k_indices_dev[layer_idx], self.k_norms_dev[layer_idx], self.setup
+        )
+        v_dequant = _dequantize_from_bf16_indices(
+            self.v_indices_dev[layer_idx], self.v_norms_dev[layer_idx], self.setup
+        )
 
         return k_dequant, v_dequant
 
     def deallocate(self):
-        """Free device memory: setup tensors and on-device index caches."""
+        """Free device memory: setup tensors and on-device index/norm caches."""
         self.setup.deallocate()
-        for t in self.k_indices_dev + self.v_indices_dev:
+        for t in self.k_indices_dev + self.v_indices_dev + self.k_norms_dev + self.v_norms_dev:
             ttnn.deallocate(t)
 
 

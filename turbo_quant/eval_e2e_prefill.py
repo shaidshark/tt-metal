@@ -60,7 +60,7 @@ def migrate_prefill_kv_to_turbo_quant(
       1. Typecasts each layer_past slab BFP8 → BF16 on device.
       2. Brings the valid prefix [0..prompt_len-1] to CPU as float32.
       3. Quantizes with TurboQuantMSE (same seed as the TTNN setup).
-      4. Stores the resulting indices + norms in the tq_cache CPU shadow so
+      4. Stores the resulting indices + norms in the tq_cache device buffers so
          that the first decode step at position prompt_len sees the full
          prefill context.
 
@@ -134,9 +134,30 @@ def migrate_prefill_kv_to_turbo_quant(
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
-        # Norms stay in CPU buffers (unchanged path).
-        tq_cache.k_norms_cpu[0][:, :, :prompt_len, :] = k_norms.float()
-        tq_cache.v_norms_cpu[0][:, :, :prompt_len, :] = v_norms.float()
+        # Phase 1.5-A2: norms live on device as BF16.
+        # Pad to max_seq_padded (same as index tensor), deallocate old, upload new.
+        max_seq_padded = tq_cache.k_norms_dev[0].shape[2]
+        k_norms_padded = torch.zeros(1, k_norms.shape[1], max_seq_padded, 1, dtype=torch.bfloat16)
+        v_norms_padded = torch.zeros(1, v_norms.shape[1], max_seq_padded, 1, dtype=torch.bfloat16)
+        k_norms_padded[:, :, :prompt_len, :] = k_norms.float().to(torch.bfloat16)
+        v_norms_padded[:, :, :prompt_len, :] = v_norms.float().to(torch.bfloat16)
+
+        ttnn.deallocate(tq_cache.k_norms_dev[0])
+        ttnn.deallocate(tq_cache.v_norms_dev[0])
+        tq_cache.k_norms_dev[0] = ttnn.from_torch(
+            k_norms_padded,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        tq_cache.v_norms_dev[0] = ttnn.from_torch(
+            v_norms_padded,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
 
 
 def main():

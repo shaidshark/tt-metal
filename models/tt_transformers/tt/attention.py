@@ -695,9 +695,10 @@ class Attention(LightweightModule):
         # KV update
         ###
         if turbo_quant_cache is not None and not kv_cache and not page_table:
-            # TurboQuant path: quantize new K/V on device, scatter into CPU shadow cache,
-            # dequantize prefix back to device. k_heads_1BKD is [1, batch, kv_heads, head_dim];
-            # permute to [batch, kv_heads, 1, head_dim] for the cache API.
+            # TurboQuant path: quantize new K/V on device, scatter indices + norms into
+            # on-device cache (no host transfer), dequantize full cache back to BF16.
+            # k_heads_1BKD is [1, batch, kv_heads, head_dim]; permute to
+            # [batch, kv_heads, 1, head_dim] for the cache API.
             # nlp_create_qkv_heads_decode outputs L1-sharded tensors; permute
             # requires interleaved layout so move to DRAM first.
             k_dram = ttnn.to_memory_config(k_heads_1BKD, ttnn.DRAM_MEMORY_CONFIG)
@@ -709,14 +710,11 @@ class Attention(LightweightModule):
             ttnn.deallocate(k_dram)
             ttnn.deallocate(v_dram)
 
-            pos_scalar = int(ttnn.to_torch(current_pos).reshape(-1)[0].item())
-
             keys, values = turbo_quant_cache.update_and_dequantize(
                 k_for_tq,
                 v_for_tq,
                 layer_idx=0,
-                current_pos=pos_scalar,
-                target_seq_len=self.max_seq_len,
+                current_pos=current_pos,
             )
             ttnn.deallocate(k_for_tq)
             ttnn.deallocate(v_for_tq)

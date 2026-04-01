@@ -341,9 +341,11 @@ def test_cache_update_and_dequantize(device, head_dim=128, bits=3, num_kv_heads=
             assert seq_out >= prev_seq_len, f"seq shrank at pos={pos}"
         prev_seq_len = seq_out
 
-    # Verify the last stored token is non-zero (i.e. pos=3 was actually written)
-    last_norm = cache.k_norms_cpu[0][:, :, 3:4, :]
-    assert last_norm.abs().max().item() > 0, "Token at pos=3 was not written to CPU cache"
+    # Verify the last stored token is non-zero (i.e. pos=3 was actually written).
+    # Norms are on device; bring a slice to CPU for assertion.
+    norms_dev_cpu = ttnn.to_torch(cache.k_norms_dev[0])  # [1, H, max_seq_padded, 32] tile-padded
+    last_norm = norms_dev_cpu[:, :, 3:4, :1]  # take logical dim=1 col
+    assert last_norm.abs().max().item() > 0, "Token at pos=3 was not written to device norm cache"
 
     cache.deallocate()
     print(f"PASS ({len(kv_tokens)} decode steps, final seq_out={prev_seq_len})")
