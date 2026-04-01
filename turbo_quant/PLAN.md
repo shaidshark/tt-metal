@@ -510,12 +510,16 @@ Two sub-steps:
   `_dequantize_from_bf16_indices` (skips internal uint32 typecast)
 - **Result: 167.6 ms/tok** (was 183ms) — ~16ms improvement ≈ expected ~15ms host transfer saving
 
-**A2. Fused dequantize kernel** (eliminates 1280 dispatch overhead):
-- New single-kernel TTNN op `turbo_quant_dequantize(indices_bf16, norms, rotation_t, centroids)`
-- Device kernel: per-tile centroid gather (LUT) + rescale multiply + inverse rotation matmul
-- Reduces 15 cascaded ops to 1 dispatch per K or V tensor
-- Expected gain: eliminate ~90ms dispatch overhead per step
-- Combined with A1: target ~40-50ms/tok (within ~1.5× of 33ms baseline)
+**A2. Norms on device + trace-compatible shapes — DONE (2026-04-01):**
+- Replace `k_norms_cpu` with `k_norms_dev` pre-allocated `[1, H, max_seq_padded, 1]` BF16 TILE DRAM
+- Scatter norms via `paged_update_cache` with `update_idxs_tensor=` (device int32 tensor)
+  → same shard pattern as indices (permute → HEIGHT_SHARD on 1 core, shard_shape `[32, 32]`)
+- Dequantize full fixed-size cache directly (no `ttnn.slice`, no `from_torch`)
+  → all shapes constant → trace-compatible
+- `attention.py`: removed `pos_scalar = ttnn.to_torch(current_pos)`, pass device tensor through
+- **Result: 130.0 ms/tok** (was 167ms A1) — ~37ms improvement from eliminating norm CPU
+  roundtrip (to_torch → CPU scatter → from_torch × 32 layers) + prefix slice overhead
+- Next: enable TTNN trace in eval_e2e.py to eliminate ~3200 dispatch calls → target ~33-40ms/tok
 
 **Option B — Fused quantized SDPA reader (maximum performance)**
 
