@@ -26,7 +26,7 @@ import time
 import torch
 import ttnn
 
-from models.tt_transformers.tt.common import Mode, sample_host
+from models.tt_transformers.tt.common import Mode, copy_host_to_device, sample_host
 from models.tt_transformers.tt.model import Transformer
 from models.tt_transformers.tt.model_config import DecodersPrecision, ModelArgs
 from turbo_quant.quantizer import TurboQuantMSE
@@ -42,6 +42,7 @@ def build_parser():
     p.add_argument("--instruct", action="store_true", default=True)
     p.add_argument("--num-layers", type=int, default=None, help="Limit to N layers (debug)")
     p.add_argument("--seed", type=int, default=42, help="TurboQuant rotation seed")
+    p.add_argument("--no-trace", action="store_true", help="Disable TTNN trace (slower, useful for debugging)")
     return p
 
 
@@ -195,10 +196,6 @@ def main():
     # ------------------------------------------------------------------ #
     print("\nLoading state dict...")
     state_dict = model_args.load_state_dict()
-    state_dict_prefix = model_args.get_state_dict_prefix("", None)
-
-    # Save embedding weight before releasing the full state dict.
-    embed_weight = state_dict[f"{state_dict_prefix}tok_embeddings.weight"].float()
 
     dtype = ttnn.bfloat8_b
     print("Loading TT model (non-paged, required for TurboQuant decode path)...")
@@ -302,59 +299,63 @@ def main():
     # Decode loop (free generation from position prompt_len)              #
     # ------------------------------------------------------------------ #
     print("\n=== Decode ===")
-    batch = 1
-    seqlen = 1
 
-    # CPU embedding (weight saved before the state dict was freed above).
-    embd = torch.nn.Embedding.from_pretrained(embed_weight, freeze=True)
-
+    use_trace = not args.no_trace
+    eot_id = tokenizer.eos_token_id
     all_new_tokens = [first_new_tok_id]
     times = []
     current_tok_id = first_new_tok_id
 
-    # EOT token id (stop condition)
-    eot_id = tokenizer.eos_token_id
+    # Warmup: compile decode programs at prompt_len.
+    print("Warmup (compiling decode programs)...")
+    t_compile = time.perf_counter()
+    host_inputs_0 = tt_model.prepare_decode_inputs_host(
+        torch.tensor([first_new_tok_id], dtype=torch.int64),
+        torch.tensor([prompt_len], dtype=torch.int64),
+    )
+    device_inputs_w = copy_host_to_device(host_inputs_0, mesh_device=mesh_device)
+    tt_out_w, _ = tt_model.ttnn_decode_forward(*device_inputs_w)
+    ttnn.deallocate(tt_out_w)
+    print(f"  Compile time: {time.perf_counter() - t_compile:.1f}s")
+
+    # Capture trace.
+    if use_trace:
+        print("Capturing decode trace...")
+        trace_inputs = copy_host_to_device(host_inputs_0, mesh_device=mesh_device)
+        trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        tt_out_trace, _ = tt_model.ttnn_decode_forward(*trace_inputs)
+        ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+        print("  Trace captured.")
+    else:
+        trace_inputs = copy_host_to_device(host_inputs_0, mesh_device=mesh_device)
+        trace_id = None
+        tt_out_trace = None
 
     for step in range(args.max_new_tokens - 1):
         pos = prompt_len + step  # absolute sequence position of current_tok_id
 
-        current_pos = torch.tensor([pos])
-        current_pos_tensor = ttnn.from_torch(
-            current_pos,
-            device=mesh_device,
-            dtype=ttnn.int32,
-            mesh_mapper=ttnn.ShardTensor2dMesh(
-                mesh_device,
-                dims=(None, None),
-                mesh_shape=model_args.cluster_shape,
-            ),
+        host_inputs_step = tt_model.prepare_decode_inputs_host(
+            torch.tensor([current_tok_id], dtype=torch.int64),
+            torch.tensor([pos], dtype=torch.int64),
         )
-
-        tt_decode_input = embd(torch.tensor([[current_tok_id]])).view(batch, seqlen, -1)
-        decode_input = model_args.prepare_residual_tensor_decode(
-            tt_decode_input,
-            model_args.get_residual_mem_config(Mode.DECODE, None),
-        )
-
-        rot_mats = tt_model.rope_setup.get_rot_mats(current_pos)
+        copy_host_to_device(host_inputs_step, device_tensors=trace_inputs)
 
         t0 = time.perf_counter()
-        tt_out = tt_model(
-            decode_input,
-            current_pos_tensor,
-            rot_mats_global=rot_mats,
-            mode=Mode.DECODE,
-            page_table=None,
-        )
+        if use_trace:
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+            tt_logits = tt_out_trace
+        else:
+            tt_logits, _ = tt_model.ttnn_decode_forward(*trace_inputs)
         elapsed = time.perf_counter() - t0
         times.append(elapsed)
 
         logits = (
-            ttnn.to_torch(tt_out, mesh_composer=mesh_composer)
+            ttnn.to_torch(tt_logits, mesh_composer=mesh_composer)
             .permute(2, 1, 0, 3)
-            .squeeze(2)[:batch, 0:1, : model_args.vocab_size]
+            .squeeze(2)[:1, 0:1, : model_args.vocab_size]
         )
-        ttnn.deallocate(tt_out)
+        if not use_trace:
+            ttnn.deallocate(tt_logits)
 
         _, next_tok = sample_host(logits, temperature=0, top_p=0.8)
         current_tok_id = int(next_tok.squeeze().item())
@@ -376,11 +377,12 @@ def main():
 
     if times:
         avg_ms = sum(times) / len(times) * 1000
-        print(f"\n=== Performance ({args.bits}-bit TurboQuant) ===")
+        mode_label = f"{args.bits}-bit TurboQuant" + (" (traced)" if use_trace else "")
+        print(f"\n=== Performance ({mode_label}) ===")
         print(f"  Prompt tokens : {prompt_len}")
         print(f"  Generated     : {len(all_new_tokens)}")
         print(f"  Avg step time : {avg_ms:.1f} ms/tok  ({1000/avg_ms:.1f} tok/s)")
-        print(f"  First decode  : {times[0]*1000:.0f} ms  (may include compile)")
+        print(f"  First step    : {times[0]*1000:.0f} ms")
         if len(times) > 1:
             warm_avg = sum(times[1:]) / len(times[1:]) * 1000
             print(f"  Warm avg      : {warm_avg:.1f} ms/tok  (step 2+)")
@@ -388,6 +390,9 @@ def main():
     # ------------------------------------------------------------------ #
     # Cleanup                                                              #
     # ------------------------------------------------------------------ #
+    if use_trace:
+        ttnn.release_trace(mesh_device, trace_id)
+
     for tq_cache in tq_caches:
         tq_cache.deallocate()
 
