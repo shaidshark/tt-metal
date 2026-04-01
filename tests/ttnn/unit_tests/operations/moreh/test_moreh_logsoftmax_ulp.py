@@ -22,6 +22,9 @@ FP32 reference:
   - Same nominal precision as a full FP32 device path; differences vs hardware
     mainly reflect operation ordering (tile-local vs fully sequential).
 
+Device requirement: FLOAT32 inputs require fp32_dest_acc_en=True in the compute
+kernel config; the FP32 ULP tests only exercise that supported combination.
+
 ULP is measured in the output dtype (BF16 or FP32).  Elements where
 |golden| is very small relative to the tensor's dynamic range are excluded
 from ULP (where the metric breaks down due to division by a tiny ULP
@@ -180,10 +183,15 @@ def _measure_ulp_safe(golden, actual, ulp_threshold, near_zero_atol_fraction):
 
 _STRATEGY_CASES = [
     ((32, 32), 1, ttnn.operations.moreh.SoftmaxOpParallelizationStrategy.SMALL_W, "SMALL_W"),
+    ((64, 96), 1, ttnn.operations.moreh.SoftmaxOpParallelizationStrategy.SMALL_W, "SMALL_W-64x96"),
     ((32, 32), 0, ttnn.operations.moreh.SoftmaxOpParallelizationStrategy.SMALL_H, "SMALL_H"),
+    ((96, 32), 0, ttnn.operations.moreh.SoftmaxOpParallelizationStrategy.SMALL_H, "SMALL_H-96x32"),
     ((2, 3, 32 * 4, 32 * 5), 3, ttnn.operations.moreh.SoftmaxOpParallelizationStrategy.LARGE_W, "LARGE_W"),
+    ((1, 2, 64, 320), 3, ttnn.operations.moreh.SoftmaxOpParallelizationStrategy.LARGE_W, "LARGE_W-1x2x64x320"),
     ((2, 3, 32 * 4, 32 * 5), 2, ttnn.operations.moreh.SoftmaxOpParallelizationStrategy.LARGE_H, "LARGE_H"),
+    ((1, 2, 256, 160), 2, ttnn.operations.moreh.SoftmaxOpParallelizationStrategy.LARGE_H, "LARGE_H-1x2x256x160"),
     ((1, 15, 32, 32), 1, ttnn.operations.moreh.SoftmaxOpParallelizationStrategy.LARGE_C, "LARGE_C"),
+    ((2, 7, 32, 32), 1, ttnn.operations.moreh.SoftmaxOpParallelizationStrategy.LARGE_C, "LARGE_C-2x7"),
 ]
 
 
@@ -192,8 +200,9 @@ _STRATEGY_CASES = [
 # ---------------------------------------------------------------------------
 
 # ULP limits depend on dest accumulation: FP32 dest tightens the reduction.
-_BF16_ULP_THRESHOLD_FP32_DEST = 16
-_BF16_ULP_THRESHOLD_BF16_DEST = 32
+# Tightened from 16/32 after BH characterization (all cases passed with margin).
+_BF16_ULP_THRESHOLD_FP32_DEST = 12
+_BF16_ULP_THRESHOLD_BF16_DEST = 24
 _BF16_NEAR_ZERO_ATOL_FRACTION = 0.02
 
 
@@ -245,11 +254,8 @@ def test_moreh_logsoftmax_ulp_bf16(device, shape, dim, strategy, desc, distribut
 # FP32 tests
 # ---------------------------------------------------------------------------
 
-# FP32 ULP threshold: device softmax uses tile-ordered reductions and possibly
-# different intermediate staging vs a flat PyTorch reference, while exp/log
-# amplify ordering differences.  This bound is intentionally conservative so
-# CI is stable; tighten only after measuring per-strategy maxima.
-_FP32_ULP_THRESHOLD = 8_000_000
+# FP32 fp32_dest_acc_en=True; BH max ~2.5e5 ULP (wide_uniform, large tensors).
+_FP32_ULP_THRESHOLD = 400_000
 _FP32_NEAR_ZERO_ATOL_FRACTION = 0.005
 
 
@@ -259,13 +265,11 @@ _FP32_NEAR_ZERO_ATOL_FRACTION = 0.005
     ids=[c[3] for c in _STRATEGY_CASES],
 )
 @pytest.mark.parametrize("distribution", ["uniform_01", "normal", "wide_uniform"])
-@pytest.mark.parametrize(
-    "fp32_dest_acc_en",
-    [False, True],
-    ids=["fp32_dest_acc_en=False", "fp32_dest_acc_en=True"],
-)
-def test_moreh_logsoftmax_ulp_fp32(device, shape, dim, strategy, desc, distribution, fp32_dest_acc_en):
-    """Characterize FP32 moreh logsoftmax ULP vs Torch FP32 golden."""
+def test_moreh_logsoftmax_ulp_fp32(device, shape, dim, strategy, desc, distribution):
+    """Characterize FP32 moreh logsoftmax ULP vs Torch FP32 golden.
+
+    fp32_dest_acc_en=True is required for FLOAT32 input (device enforces this).
+    """
     torch.manual_seed(42)
     if distribution == "uniform_01":
         x = torch.empty(shape, dtype=torch.float32).uniform_(0.0, 1.0)
@@ -275,23 +279,22 @@ def test_moreh_logsoftmax_ulp_fp32(device, shape, dim, strategy, desc, distribut
         x = torch.empty(shape, dtype=torch.float32).uniform_(-1e3, 1e3)
 
     golden = _golden_logsoftmax_fp32(x, dim=dim)
-    actual = _run_ttnn_logsoftmax(x, ttnn.float32, device, dim, strategy, fp32_dest_acc_en)
+    actual = _run_ttnn_logsoftmax(x, ttnn.float32, device, dim, strategy, fp32_dest_acc_en=True)
 
     passed, max_ulp, max_atol_err, msg = _measure_ulp_safe(
         golden, actual, _FP32_ULP_THRESHOLD, _FP32_NEAR_ZERO_ATOL_FRACTION
     )
     logger.info(
         "moreh.logsoftmax ULP dtype=FP32 desc=%r distribution=%r shape=%s dim=%s "
-        "fp32_dest_acc_en=%s max_ulp=%s ulp_threshold=%s max_atol_err=%s passed=%s | %s",
+        "fp32_dest_acc_en=True max_ulp=%s ulp_threshold=%s max_atol_err=%s passed=%s | %s",
         desc,
         distribution,
         shape,
         dim,
-        fp32_dest_acc_en,
         max_ulp,
         _FP32_ULP_THRESHOLD,
         max_atol_err,
         passed,
         msg,
     )
-    assert passed, f"[FP32 {desc} {distribution} fp32_dest_acc_en={fp32_dest_acc_en}] {msg}"
+    assert passed, f"[FP32 {desc} {distribution}] {msg}"

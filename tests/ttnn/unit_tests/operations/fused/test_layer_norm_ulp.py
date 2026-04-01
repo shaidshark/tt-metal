@@ -156,14 +156,18 @@ def _run_ttnn_layer_norm(
 # BF16 tests
 # ---------------------------------------------------------------------------
 
-# Layer norm chains mean, variance, rsqrt, and elementwise ops; error compounds.
-# Start conservative (256 ULP); tighten only if hardware + golden routinely measure lower.
-_BF16_ULP_THRESHOLD = 256
+# BH characterization stayed below ~14 ULP; keep modest margin.
+_BF16_ULP_THRESHOLD = 24
 _BF16_NEAR_ZERO_ATOL_FRACTION = 0.02
 
 _SHAPES = [
     (32, 64, "32x64"),
     (37, 41, "37x41-odd"),
+    (17, 33, "17x33-odd"),
+    (128, 128, "128x128"),
+    (256, 64, "256x64-wide"),
+    (64, 256, "64x256-tall"),
+    (1, 512, "1x512-vector"),
 ]
 
 
@@ -234,9 +238,8 @@ def test_layer_norm_ulp_bf16_with_weight_bias(device, h, w, desc, use_welford):
 # FP32 tests
 # ---------------------------------------------------------------------------
 
-# Device vs torch both FP32 but ordering differs (tiling, fused stages).
-# Threshold is intentionally very high until characterized on hardware.
-_FP32_ULP_THRESHOLD = 50_000_000
+# BH: ~1.28e6 on 32x64; larger mats + use_welford=False top ~1.73e6 (e.g. 64x256).
+_FP32_ULP_THRESHOLD = 1_900_000
 _FP32_NEAR_ZERO_ATOL_FRACTION = 0.005
 
 

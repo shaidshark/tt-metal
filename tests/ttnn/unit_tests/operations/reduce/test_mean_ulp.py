@@ -157,19 +157,31 @@ def _measure_ulp_safe(golden, actual, ulp_threshold, near_zero_atol_fraction):
 
 _SHAPES_AND_DIMS = [
     # Tile-axis reductions: W (-1), H (-2), HW ([-2,-1]).
+    ((1, 1, 32, 256), -1, "W-256"),
+    ((1, 1, 32, 512), -1, "W-512"),
     ((1, 1, 32, 1024), -1, "W-1024"),
+    ((1, 1, 32, 2048), -1, "W-2048"),
     ((1, 1, 32, 4096), -1, "W-4096"),
+    ((1, 1, 32, 8192), -1, "W-8192"),
+    ((1, 1, 128, 32), -2, "H-128"),
+    ((1, 1, 512, 32), -2, "H-512"),
     ((1, 1, 1024, 32), -2, "H-1024"),
+    ((1, 1, 2048, 32), -2, "H-2048"),
     ((1, 1, 4096, 32), -2, "H-4096"),
     ((1, 1, 64, 64), [-2, -1], "HW-64x64"),
+    ((1, 1, 96, 160), [-2, -1], "HW-96x160"),
     ((1, 1, 128, 128), [-2, -1], "HW-128x128"),
+    ((1, 1, 256, 256), [-2, -1], "HW-256x256"),
     ((1, 1, 32, 32768), -1, "W-32768"),
     ((1, 1, 37, 41), -1, "W-odd-41"),
     ((1, 1, 37, 41), -2, "H-odd-37"),
+    ((2, 1, 48, 64), -1, "W-2batch-48x64"),
     # Non-HW-axis reductions: batch (0), channel (1), multi-dim ([0,1]).
     # These go through transpose + sequential reduce (reduce_nd_loop).
     ((4, 3, 32, 32), 0, "batch-4"),
+    ((8, 3, 32, 32), 0, "batch-8"),
     ((4, 3, 32, 32), 1, "channel-3"),
+    ((2, 5, 64, 64), 1, "channel-5"),
     ((4, 3, 32, 32), [0, 1], "batch+channel"),
 ]
 
@@ -225,10 +237,8 @@ def test_mean_ulp_bf16(device, shape, dim, desc, distribution):
 # FP32 tests
 # ---------------------------------------------------------------------------
 
-# FP32 ULP threshold: device and PyTorch both use FP32 accumulation but
-# differ in operation ordering (tile-based vs sequential), so exact match
-# is not expected.  Measured max ULP is ~1.6M for normal distribution.
-_FP32_ULP_THRESHOLD = 2_000_000
+# FP32: tile vs sequential ordering; BH sweeps topped ~5.1e5 ULP (batch+channel).
+_FP32_ULP_THRESHOLD = 700_000
 _FP32_NEAR_ZERO_ATOL_FRACTION = 0.005
 
 
