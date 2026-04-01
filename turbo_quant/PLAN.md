@@ -216,10 +216,12 @@ turbo_quant/
 ├── quantizer.py             # TurboQuantMSE, TurboQuantProd, OutlierAwareTurboQuant
 ├── bitpack.py               # Bit-packing/unpacking for 1/2/3/4-bit indices
 ├── kv_cache.py              # HuggingFace-compatible KV cache wrapper (with bit-packing)
-├── llama_integration.py     # Patch/hook for LlamaForCausalLM
+├── llama_integration.py     # HuggingFace Llama generation integration
+├── ttnn_integration.py      # TTNN on-device quantize/dequantize (requires TT hardware)
 ├── benchmarks/
 │   ├── __init__.py
-│   ├── test_correctness.py  # Unit tests for all components
+│   ├── test_correctness.py  # 34 CPU unit tests (~0.8s)
+│   ├── test_ttnn.py         # 7 TTNN hardware tests (run on Wormhole/Blackhole)
 │   ├── eval_perplexity.py   # Synthetic + real model perplexity evaluation
 │   ├── eval_latency.py      # Throughput, memory, decode simulation
 │   ├── eval_needle.py       # Needle-in-a-haystack retrieval test
@@ -347,10 +349,40 @@ Verified on Llama-3.1-8B-Instruct (30 tokens, greedy decoding):
 - Quantize/dequantize overhead negligible vs baseline (~0-2%)
 - Rewrote kv_cache.py to implement transformers 5.x Cache protocol (TurboQuantLayer + TurboQuantCache)
 
+### TTNN Integration (Phase 1) — DONE (code written, needs hardware validation)
+
+Composite TTNN operations for on-device TurboQuant, built from existing primitives:
+
+**Files:**
+- `turbo_quant/ttnn_integration.py` — Core TTNN implementation
+- `turbo_quant/benchmarks/test_ttnn.py` — 7 hardware tests
+
+**Components:**
+- `TTNNTurboQuantSetup`: Pushes rotation matrix [128,128] + codebook to device DRAM
+- `turbo_quant_quantize()`: `ttnn.matmul` → `ttnn.square/sum/sqrt` (L2 norm) → `ttnn.div` (normalize) → cascaded `ttnn.ge/add` (bucketize)
+- `turbo_quant_dequantize()`: cascaded `ttnn.where` (gather centroids) → `ttnn.mul` (rescale) → `ttnn.matmul` (inverse rotation)
+- `TTNNTurboQuantCache`: Pre-allocated compressed cache (UINT32 indices + BF16 norms) on device
+- `validate_against_cpu_reference()`: Compares TTNN vs CPU output (cosine > 0.95, index match > 90%)
+
+**How to test on Wormhole:**
+```bash
+PYTHONPATH=/path/to/tt-metal python turbo_quant/benchmarks/test_ttnn.py
+# Or with options:
+python turbo_quant/benchmarks/test_ttnn.py --device-id 0 --bits 3
+```
+
+**Known limitations (to address in future phases):**
+- Bucketize via cascaded `ttnn.ge()` + `ttnn.add()` — 7 comparisons for 3-bit, functional but not optimal
+- Centroid gather via cascaded `ttnn.where()` — 8 branches for 3-bit, same trade-off
+- `TTNNTurboQuantCache.update_and_dequantize()` has a TODO for in-place cache scatter — needs an equivalent of `paged_update_cache` for the compressed format (indices + norms instead of raw KV)
+- No bit-packing on device yet — indices stored as UINT32 (Phase 2 would pack to sub-byte)
+
 ## Remaining Work
 
-- **TTNN port (Phase 1)**: Compose TurboQuant from existing TTNN ops (matmul, embedding, eltwise) for on-device quantization. Key files: `turbo_quant/ttnn_integration.py` (new), `models/tt_transformers/tt/attention.py` (modify cache setup + decode path). See detailed plan at `.claude/plans/purrfect-sprouting-locket.md`.
-- **TTNN port (Phase 1.5 — SDPA kernel awareness)**: The SDPA kernel (`ttnn/cpp/ttnn/operations/transformer/sdpa/`) will likely need changes to read compressed KV directly instead of dequantized BF16. This eliminates the dequantize → DRAM → SDPA round-trip and is where the real memory bandwidth win comes from. Deferred but the compressed storage format in Phase 1 must be SDPA-kernel-friendly (tile-aligned, easy to unpack in a reader kernel).
-- **TTNN port (Phase 2)**: Fused device kernels for quantize/dequantize, and ultimately a fused quantized SDPA that dequantizes on-the-fly during attention computation.
+- **TTNN hardware validation**: Run `test_ttnn.py` on Wormhole, fix any issues found
+- **In-place cache update**: Implement scatter/update for compressed cache (equivalent to `paged_update_cache` but writing indices + norms). Needed to complete the decode loop integration.
+- **Llama attention integration**: Modify `models/tt_transformers/tt/attention.py` to use `TTNNTurboQuantCache` as an alternative to BFP8 cache (lines 385-439 for cache setup, 696-711 for decode update)
+- **TTNN port (Phase 1.5 — SDPA kernel awareness)**: The SDPA kernel (`ttnn/cpp/ttnn/operations/transformer/sdpa/`) will likely need changes to read compressed KV directly instead of dequantized BF16. This eliminates the dequantize → DRAM → SDPA round-trip and is where the real memory bandwidth win comes from. The compressed storage format must be SDPA-kernel-friendly (tile-aligned, easy to unpack in a reader kernel).
+- **TTNN port (Phase 2)**: Fused device kernels for quantize/dequantize (eliminate cascaded ops), and ultimately a fused quantized SDPA that dequantizes on-the-fly during attention computation.
 - **Bit-packing for outlier/prod variants**: Extend packing to handle mixed bit-widths (outlier) and QJL sign tensors (prod)
 - **LongBench evaluation**: Full LongBench suite to reproduce paper numbers
