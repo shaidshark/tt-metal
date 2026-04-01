@@ -480,17 +480,71 @@ roundtrip cost per decode step (quantize→scatter→upload→dequantize).
 
 2. **Longer prompt quality**: Run `eval_e2e_prefill.py` with a multi-sentence prompt at `--max-seq-len 512` to confirm coherence holds across longer contexts.
 
-### Phase 1.5 — SDPA kernel awareness (high value, high effort)
+### Phase 1.5 — Eliminate CPU roundtrip and reduce dispatch overhead
 
-Current decode path: **quantize → CPU scatter → upload prefix → dequantize to BF16 → DRAM → SDPA**
+**Current decode path and overhead breakdown** (measured at pos≈42, 32 layers):
 
-The dequantize→DRAM→SDPA round-trip re-inflates KV to BF16 and is where bandwidth is wasted. The fix is modifying the SDPA reader kernel (`ttnn/cpp/ttnn/operations/transformer/sdpa/`) to unpack compressed KV (indices + norms) on-the-fly during attention, eliminating the BF16 intermediate entirely. The compressed cache format must be tile-aligned for this.
+```
+quantize (on-device) → to_torch ──┐  ~15ms  host transfers (128 from_torch calls)
+                                  │         for prefix upload (~2MB total)
+CPU scatter (Python) ─────────────┤
+                                  │
+from_torch (prefix) ──────────────┘
+dequantize (on-device)               ~96ms  ~1280 TTNN kernel dispatches
+                                            (15 ops × 2 K/V × 32 layers)
+SDPA                                 ~33ms  SDPA kernel itself
+─────────────────────────────────────────────────────────────────────────
+                                    ~183ms  (vs 33ms baseline → 5.5× overhead)
+```
 
-### Phase 2 — Fused kernels
+**Option A — On-device compressed cache + fused dequantize (CHOSEN)**
 
-- Fused quantize/dequantize kernels (replace cascaded `ttnn.ge/where` ops with a single kernel)
-- Fused quantized SDPA (dequantize on-the-fly inside the attention kernel)
-- On-device cache scatter (replace CPU shadow with `paged_update_cache`-equivalent for UINT32 + BF16)
+Two sub-steps:
+
+**A1. On-device cache scatter — DONE (2026-04-01):**
+- Pre-allocate indices `[1, H, max_seq, D]` as BF16 on device (indices 0-7 exact in BF16)
+- Norms stay CPU (tiny: ≤1KB/layer at max_seq=256)
+- After quantize: permute `[batch, H, 1, D]` → `[1, batch, H, D]`; HEIGHT_SHARD on 1 core (L1);
+  scatter with `paged_update_cache(cache, sharded_input, update_idxs=[pos])`
+- Dequantize: slice prefix from device cache + upload norm prefix from CPU; use
+  `_dequantize_from_bf16_indices` (skips internal uint32 typecast)
+- **Result: 167.6 ms/tok** (was 183ms) — ~16ms improvement ≈ expected ~15ms host transfer saving
+
+**A2. Fused dequantize kernel** (eliminates 1280 dispatch overhead):
+- New single-kernel TTNN op `turbo_quant_dequantize(indices_bf16, norms, rotation_t, centroids)`
+- Device kernel: per-tile centroid gather (LUT) + rescale multiply + inverse rotation matmul
+- Reduces 15 cascaded ops to 1 dispatch per K or V tensor
+- Expected gain: eliminate ~90ms dispatch overhead per step
+- Combined with A1: target ~40-50ms/tok (within ~1.5× of 33ms baseline)
+
+**Option B — Fused quantized SDPA reader (maximum performance)**
+
+Modify `reader_interleaved.cpp` + `sdpa.cpp` so the SDPA kernel reads compressed KV
+(UINT32 indices + BF16 norms) from DRAM directly, dequantizing on-the-fly without
+any BF16 intermediate tensor in DRAM. This eliminates the separate dequantize pass
+entirely and removes the need for a full-size BF16 KV tensor per decode step.
+
+**SDPA kernel files** (from exploration):
+- Reader: `ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/reader_interleaved.cpp`
+  - `read_chunk_with_padding()` → fills `c_1` (K) and `c_2` (V) CBs in DRAM tile format
+  - K stored **transposed** in DRAM: `[B, NKH, DHt, Skt]`; V: `[B, NKH, Skt, DHt]`
+- Program factory: `device/sdpa_program_factory.cpp` — sets up CBs, compile/runtime args
+- Dtype check: `device/sdpa_device_operation.cpp:41` — must relax to accept new format
+- Reader kernels are RISC-V dataflow (NOC read/write only, no tensor compute)
+  → decompression compute cannot live in reader alone; requires compute kernel co-operation
+
+Reader cannot do the rotation matmul (RISC-V, no tensor compute), so Option B requires
+either: (a) a compute preamble kernel that dequantizes a chunk into L1 before SDPA reads it,
+or (b) restructuring to pass compressed data through CBs and dequantize inside `sdpa.cpp`.
+
+Option B builds on A2 (reuse the fused dequantize kernel) and is the target for
+production-grade performance. Implement A before B.
+
+### Phase 2 — Lower priority
+
+- Fused quantize kernel (replace cascaded `ttnn.ge/add` ops with a single kernel)
+- On-device cache scatter for prod/outlier variants
+- Bit-packing on device (sub-byte storage for indices)
 
 ### Lower priority
 

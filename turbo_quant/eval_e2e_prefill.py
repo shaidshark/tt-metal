@@ -50,6 +50,7 @@ def migrate_prefill_kv_to_turbo_quant(
     tq_caches,
     prompt_len: int,
     bits: int,
+    mesh_device,
     seed: int = 42,
 ):
     """Copy prefill KV from layer_past into TurboQuant CPU shadow buffers.
@@ -68,6 +69,7 @@ def migrate_prefill_kv_to_turbo_quant(
         tq_caches: List of TTNNTurboQuantCache, one per layer.
         prompt_len: Number of prompt tokens (valid positions in layer_past).
         bits: Quantisation bit-width (must match tq_cache settings).
+        mesh_device: TTNN mesh device (needed to upload BF16 index tensors).
         seed: Rotation matrix seed (must match tq_cache settings).
     """
     head_dim = tt_model.layers[0].attention.head_dim
@@ -100,10 +102,40 @@ def migrate_prefill_kv_to_turbo_quant(
         k_idx, k_norms = cpu_quantizer.quantize(k_prefix)  # uint8 [..., head_dim], float [..., 1]
         v_idx, v_norms = cpu_quantizer.quantize(v_prefix)
 
-        # Write into TurboQuant shadow (layer_idx=0 since each cache covers 1 layer).
-        tq_cache.k_indices_cpu[0][:, :, :prompt_len, :] = k_idx.int()
+        # Phase 1.5-A1: indices live on device as BF16.
+        # Convert uint8 → float32 → bfloat16, then pad to max_seq_padded and upload.
+        max_seq_padded = tq_cache.k_indices_dev[0].shape[2]
+        k_idx_bf16 = k_idx.float().to(torch.bfloat16)  # [1, H, prompt_len, D]
+        v_idx_bf16 = v_idx.float().to(torch.bfloat16)
+
+        pad_len = max_seq_padded - prompt_len
+        if pad_len > 0:
+            pad = torch.zeros(1, k_idx_bf16.shape[1], pad_len, k_idx_bf16.shape[3], dtype=torch.bfloat16)
+            k_idx_padded = torch.cat([k_idx_bf16, pad], dim=2)
+            v_idx_padded = torch.cat([v_idx_bf16, pad], dim=2)
+        else:
+            k_idx_padded = k_idx_bf16
+            v_idx_padded = v_idx_bf16
+
+        ttnn.deallocate(tq_cache.k_indices_dev[0])
+        ttnn.deallocate(tq_cache.v_indices_dev[0])
+        tq_cache.k_indices_dev[0] = ttnn.from_torch(
+            k_idx_padded,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        tq_cache.v_indices_dev[0] = ttnn.from_torch(
+            v_idx_padded,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+        # Norms stay in CPU buffers (unchanged path).
         tq_cache.k_norms_cpu[0][:, :, :prompt_len, :] = k_norms.float()
-        tq_cache.v_indices_cpu[0][:, :, :prompt_len, :] = v_idx.int()
         tq_cache.v_norms_cpu[0][:, :, :prompt_len, :] = v_norms.float()
 
 
@@ -237,7 +269,9 @@ def main():
     # ------------------------------------------------------------------ #
     # Migrate prefill KV into TurboQuant shadow buffers                   #
     # ------------------------------------------------------------------ #
-    migrate_prefill_kv_to_turbo_quant(tt_model, tq_caches, prompt_len=prompt_len, bits=args.bits, seed=args.seed)
+    migrate_prefill_kv_to_turbo_quant(
+        tt_model, tq_caches, prompt_len=prompt_len, bits=args.bits, mesh_device=mesh_device, seed=args.seed
+    )
 
     # Attach caches to attention layers for the decode path.
     for layer, tq_cache in zip(tt_model.layers, tq_caches):
