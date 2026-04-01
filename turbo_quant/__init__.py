@@ -14,3 +14,20 @@ __all__ = [
     "pack",
     "unpack",
 ]
+
+# Conditional TTNN exports (only available with Tenstorrent hardware)
+try:
+    from turbo_quant.ttnn_integration import (
+        TTNNTurboQuantSetup,
+        TTNNTurboQuantCache,
+        turbo_quant_quantize,
+        turbo_quant_dequantize,
+    )
+    __all__ += [
+        "TTNNTurboQuantSetup",
+        "TTNNTurboQuantCache",
+        "turbo_quant_quantize",
+        "turbo_quant_dequantize",
+    ]
+except ImportError:
+    pass
