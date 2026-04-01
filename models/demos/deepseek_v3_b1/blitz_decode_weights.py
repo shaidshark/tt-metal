@@ -999,10 +999,19 @@ class BlitzDecodeWeights:
             per_tp_raw.append(torch.frombuffer(bytes(o_packed + shared_packed), dtype=torch.int32).clone())
 
         # -- Build UINT32 tensor on device ------------------------------
+        # Reshape from (1, W*N) to (W//32*N, 32) so the HEIGHT_SHARDED shard
+        # shape (W//32, 32) satisfies the tile-alignment check.  The physical
+        # bytes per core are identical: core k starts at base + k*W*4 in both
+        # layouts.  OverlappedTensor views use buffer_address()+byte_offset so
+        # the logical shape is irrelevant.
+        assert (
+            uint32_per_shard % 32 == 0
+        ), f"uint32_per_shard={uint32_per_shard} must be divisible by 32 for tile-aligned shard shape"
+        rows_per_core = uint32_per_shard // 32
         if mla_tp == 1:
-            combined = per_tp_raw[0].reshape(1, uint32_per_shard * total_cores)
+            combined = per_tp_raw[0].reshape(rows_per_core * total_cores, 32)
         else:
-            combined = torch.cat([t.reshape(1, -1) for t in per_tp_raw], dim=1)
+            combined = torch.cat([t.reshape(rows_per_core * total_cores, 32) for t in per_tp_raw], dim=0)
 
         combined_crs_ranges = (
             list(cfg.o_proj_core_range_set.ranges())
@@ -1013,11 +1022,11 @@ class BlitzDecodeWeights:
         combined_crs = ttnn.CoreRangeSet(combined_crs_ranges)
         shard_spec = ttnn.ShardSpec(
             combined_crs,
-            (1, uint32_per_shard),
+            (rows_per_core, 32),
             ttnn.ShardOrientation.ROW_MAJOR,
         )
         mem_config = ttnn.MemoryConfig(
-            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
             ttnn.BufferType.L1,
             shard_spec,
         )
@@ -1026,23 +1035,24 @@ class BlitzDecodeWeights:
             mesh_mapper = ttnn.ReplicateTensorToMesh(self._device)
         else:
             mesh_shape = (self._device.shape[0], self._device.shape[1])
-            mesh_mapper = ttnn.ShardTensor2dMesh(self._device, mesh_shape=mesh_shape, dims=(None, 1))
+            # dims=(None, 0): replicate across mesh rows, split tensor dim 0
+            # (rows) across mesh cols so each TP device gets its own slice.
+            mesh_mapper = ttnn.ShardTensor2dMesh(self._device, mesh_shape=mesh_shape, dims=(None, 0))
         device_for_torch = self._device if move_to_device else None
 
         if device_for_torch is not None:
-            # Pass memory_config directly to avoid the interleaved→sharded step.
-            # This (1, N) row-major uint32 tensor has a page size equal to the full
-            # row (~17 MB), so interleaved_to_sharded would allocate CBs that far
-            # exceed the 1.5 MB L1 limit on BH.  uint32 has no bfloat4_b/bfloat8_b
-            # keyword-arg binding bug, so from_torch with memory_config works here.
+            # Go DRAM-first then to_memory_config to avoid the ttnn::tilize path.
+            # from_torch with memory_config=L1_sharded triggers a tilize intermediate
+            # that doubles L1 usage per core, causing OOM.  The DRAM→to_memory_config
+            # path (same as q_ab_kv_a and kv_b12) copies directly without a temp buffer.
             fused = ttnn.from_torch(
                 combined,
                 dtype=ttnn.uint32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=device_for_torch,
-                memory_config=mem_config,
                 mesh_mapper=mesh_mapper,
             )
+            fused = ttnn.to_memory_config(fused, mem_config)
         else:
             fused = ttnn.Tensor(combined.numpy(), ttnn.uint32, None, ttnn.ROW_MAJOR_LAYOUT)
 

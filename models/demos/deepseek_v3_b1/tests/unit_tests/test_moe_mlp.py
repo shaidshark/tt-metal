@@ -361,21 +361,6 @@ def create_routed_expert_tensors(
     gate_proj_core_ranges = ttnn.CoreRangeSet([ttnn.CoreRange(core, core) for core in gate_proj_worker_cores])
     num_gate_proj_cores = len(gate_proj_worker_cores)
 
-    # Build attention-side overlapped tensors from state dict via prepare_weights.
-    attn = prepare_attention_weights(bdw, state_dict, layer_idx=layer_idx, is_moe=is_moe, move_to_device=True)
-    ttnn_gate_mm_weights = attn.gate_mm
-    ttnn_rmsnorm_gamma = attn.ffn_norm
-    if ttnn_gate_mm_weights is not None:
-        compute_core_grid = ttnn_gate_mm_weights.core_range_set
-
-    # Routing tensors (only when enable_routing=True)
-    if not enable_routing:
-        ttnn_gate_mm_weights = None
-    ttnn_gate_bias = None
-    ttnn_gate_indices = None
-    gate_output_scores_tensor = None
-    gate_output_indices_tensor = None
-
     # ── Compute dimensions for expert DRAM matmul (down_proj padding for output extraction) ──
     num_banks = device.dram_grid_size().x
     tile_w = RoutedExpert.TILE_W
@@ -388,6 +373,11 @@ def create_routed_expert_tensors(
     up_proj_weights_dict = {}
     down_proj_weights_dict = {}
 
+    # Load expert weights to DRAM BEFORE allocating attention weights to L1.
+    # to_memory_config for DRAM-sharded expert tensors dispatches a copy program
+    # that needs L1 CBs.  If attention weights are already in L1 at those CB
+    # addresses, the dispatch check fires a "CB clash" error.  Loading to DRAM
+    # first (L1 is empty) avoids this.
     if is_moe:
         # Expected HF expert shapes: gate/up (GATE_PROJ_N, K), down (K, GATE_PROJ_N)
         expected_gate_up = (RoutedExpert.GATE_PROJ_N, RoutedExpert.K)
@@ -457,6 +447,23 @@ def create_routed_expert_tensors(
         gate_proj_expert_tensors = None  # unused when is_moe=False
         up_proj_expert_tensors = None
         down_proj_expert_tensors = None
+
+    # Build attention-side overlapped tensors from state dict via prepare_weights.
+    # Must run AFTER routed expert weights are in DRAM so L1 is clean for the
+    # to_memory_config dispatches used internally.
+    attn = prepare_attention_weights(bdw, state_dict, layer_idx=layer_idx, is_moe=is_moe, move_to_device=True)
+    ttnn_gate_mm_weights = attn.gate_mm
+    ttnn_rmsnorm_gamma = attn.ffn_norm
+    if ttnn_gate_mm_weights is not None:
+        compute_core_grid = ttnn_gate_mm_weights.core_range_set
+
+    # Routing tensors (only when enable_routing=True)
+    if not enable_routing:
+        ttnn_gate_mm_weights = None
+    ttnn_gate_bias = None
+    ttnn_gate_indices = None
+    gate_output_scores_tensor = None
+    gate_output_indices_tensor = None
 
     if enable_routing:
         assert is_moe, "enable_routing=True is only supported with MoE weights"
