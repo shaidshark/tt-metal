@@ -1,4 +1,9 @@
-"""HuggingFace-compatible KV cache with TurboQuant compression."""
+"""HuggingFace-compatible KV cache with TurboQuant compression.
+
+Implements the transformers 5.x Cache protocol:
+  - TurboQuantLayer: per-layer compressed storage (replaces DynamicLayer)
+  - TurboQuantCache: top-level cache (subclasses Cache)
+"""
 
 from __future__ import annotations
 
@@ -9,12 +14,211 @@ from turbo_quant.quantizer import TurboQuantMSE, TurboQuantProd, OutlierAwareTur
 from turbo_quant.bitpack import pack, unpack
 
 
+def _make_quantizer(variant, head_dim, bits, seed, device, dtype,
+                    outlier_bits=3, normal_bits=2, num_outlier_channels=32, outlier_mode="static"):
+    if variant == "outlier":
+        return OutlierAwareTurboQuant(
+            head_dim=head_dim, outlier_bits=outlier_bits, normal_bits=normal_bits,
+            num_outlier_channels=num_outlier_channels, outlier_mode=outlier_mode,
+            seed=seed, device=device, dtype=dtype,
+        )
+    elif variant == "prod":
+        return TurboQuantProd(head_dim=head_dim, bits=bits, seed=seed, device=device, dtype=dtype)
+    else:
+        return TurboQuantMSE(head_dim=head_dim, bits=bits, seed=seed, device=device, dtype=dtype)
+
+
+class TurboQuantLayer:
+    """Per-layer compressed KV storage, compatible with transformers' CacheLayerMixin.
+
+    Stores quantized indices + norms instead of raw key/value tensors.
+    Dequantizes on read to return full-precision tensors for attention.
+    """
+
+    def __init__(self, quantizer, head_dim: int, bits: int, variant: str, use_bitpack: bool):
+        self.quantizer = quantizer
+        self.head_dim = head_dim
+        self.bits = bits
+        self.variant = variant
+        self.use_bitpack = use_bitpack
+
+        # Compressed storage
+        self._key_compressed: dict | None = None
+        self._val_compressed: dict | None = None
+
+        # Dequantized views (for .keys/.values compatibility)
+        self._keys_deq: torch.Tensor | None = None
+        self._values_deq: torch.Tensor | None = None
+
+        self.is_initialized = False
+
+    @property
+    def keys(self) -> torch.Tensor | None:
+        if self._key_compressed is None:
+            return None
+        if self._keys_deq is None:
+            self._keys_deq = self._dequantize(self._key_compressed)
+        return self._keys_deq
+
+    @keys.setter
+    def keys(self, value):
+        # Allow setting for compatibility; store raw if needed
+        pass
+
+    @property
+    def values(self) -> torch.Tensor | None:
+        if self._val_compressed is None:
+            return None
+        if self._values_deq is None:
+            self._values_deq = self._dequantize(self._val_compressed)
+        return self._values_deq
+
+    @values.setter
+    def values(self, value):
+        pass
+
+    @property
+    def device(self):
+        if self._key_compressed is not None:
+            return self._key_compressed["indices"].device
+        return torch.device("cpu")
+
+    @property
+    def dtype(self):
+        if self._key_compressed is not None:
+            return self._key_compressed["norms"].dtype
+        return torch.float32
+
+    def lazy_initialization(self, key_states: torch.Tensor, value_states: torch.Tensor):
+        self.is_initialized = True
+
+    def update(
+        self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self.is_initialized:
+            self.lazy_initialization(key_states, value_states)
+
+        # Quantize new tokens
+        new_key_q = self._quantize(key_states)
+        new_val_q = self._quantize(value_states)
+
+        # Append to existing compressed cache
+        self._key_compressed = self._append(self._key_compressed, new_key_q)
+        self._val_compressed = self._append(self._val_compressed, new_val_q)
+
+        # Invalidate dequantized cache
+        self._keys_deq = None
+        self._values_deq = None
+
+        # Return full dequantized tensors
+        return self.keys, self.values
+
+    def get_seq_length(self) -> int:
+        if self._key_compressed is None:
+            return 0
+        # Sequence dim is always dim=2 (batch, heads, seq, ...)
+        return self._key_compressed["norms"].shape[2]
+
+    def get_max_cache_shape(self) -> int:
+        return -1
+
+    def get_mask_sizes(self, query_length: int) -> tuple[int, int]:
+        kv_length = self.get_seq_length() + query_length
+        return kv_length, 0
+
+    @property
+    def is_compileable(self) -> bool:
+        return False
+
+    @property
+    def is_sliding(self) -> bool:
+        return False
+
+    def reorder_cache(self, beam_idx: torch.Tensor) -> None:
+        if self._key_compressed is not None:
+            self._key_compressed = {k: v.index_select(0, beam_idx) for k, v in self._key_compressed.items()}
+            self._val_compressed = {k: v.index_select(0, beam_idx) for k, v in self._val_compressed.items()}
+            self._keys_deq = None
+            self._values_deq = None
+
+    def crop(self, max_length: int) -> None:
+        if self._key_compressed is not None:
+            self._key_compressed = {k: v[:, :, :max_length] for k, v in self._key_compressed.items()}
+            self._val_compressed = {k: v[:, :, :max_length] for k, v in self._val_compressed.items()}
+            self._keys_deq = None
+            self._values_deq = None
+
+    def reset(self) -> None:
+        self._key_compressed = None
+        self._val_compressed = None
+        self._keys_deq = None
+        self._values_deq = None
+        self.is_initialized = False
+
+    def batch_repeat_interleave(self, repeats: int) -> None:
+        if self._key_compressed is not None:
+            self._key_compressed = {k: v.repeat_interleave(repeats, dim=0) for k, v in self._key_compressed.items()}
+            self._val_compressed = {k: v.repeat_interleave(repeats, dim=0) for k, v in self._val_compressed.items()}
+            self._keys_deq = None
+            self._values_deq = None
+
+    def batch_select_indices(self, indices: torch.Tensor) -> None:
+        if self._key_compressed is not None:
+            self._key_compressed = {k: v.index_select(0, indices) for k, v in self._key_compressed.items()}
+            self._val_compressed = {k: v.index_select(0, indices) for k, v in self._val_compressed.items()}
+            self._keys_deq = None
+            self._values_deq = None
+
+    def offload(self) -> None:
+        pass
+
+    def prefetch(self) -> None:
+        pass
+
+    # --- Internal ---
+
+    def _quantize(self, x: torch.Tensor) -> dict:
+        if self.variant == "prod":
+            mse_idx, mse_norms, qjl_signs, res_norms = self.quantizer.quantize(x)
+            return {"indices": mse_idx, "norms": mse_norms, "qjl_signs": qjl_signs, "residual_norms": res_norms}
+        else:
+            indices, norms = self.quantizer.quantize(x)
+            if self.use_bitpack:
+                indices = pack(indices, self.bits)
+            return {"indices": indices, "norms": norms}
+
+    def _dequantize(self, compressed: dict) -> torch.Tensor:
+        if self.variant == "prod":
+            return self.quantizer.dequantize(
+                compressed["indices"], compressed["norms"],
+                compressed["qjl_signs"], compressed["residual_norms"],
+            )
+        else:
+            indices = compressed["indices"]
+            if self.use_bitpack:
+                indices = unpack(indices, self.bits, self.head_dim)
+            return self.quantizer.dequantize(indices, compressed["norms"])
+
+    def _append(self, existing: dict | None, new: dict) -> dict:
+        if existing is None:
+            return new
+        return {k: torch.cat([existing[k], new[k]], dim=2) for k in new}
+
+    def memory_usage_bytes(self) -> int:
+        total = 0
+        for compressed in [self._key_compressed, self._val_compressed]:
+            if compressed is not None:
+                for v in compressed.values():
+                    total += v.nelement() * v.element_size()
+        return total
+
+
 class TurboQuantCache:
     """Drop-in replacement for HuggingFace's DynamicCache that stores
     key/value tensors in TurboQuant-compressed form.
 
-    Compatible with transformers' Cache protocol: provides update() and
-    property accessors for key_cache / value_cache that dequantize on read.
+    Implements the transformers 5.x Cache protocol with a list of
+    TurboQuantLayer objects.
     """
 
     def __init__(
@@ -32,68 +236,29 @@ class TurboQuantCache:
         outlier_mode: str = "static",
         use_bitpack: bool = True,
     ):
-        """
-        Args:
-            num_layers: Number of transformer layers.
-            head_dim: Dimension of each attention head.
-            bits: Quantization bit-width (2, 3, or 4). Used for "mse" and "prod" variants.
-            variant: "mse" for TurboQuantMSE, "prod" for TurboQuantProd,
-                     "outlier" for OutlierAwareTurboQuant.
-            seed: Random seed for rotation/projection matrices.
-            device: Target device.
-            dtype: Computation dtype.
-            outlier_bits: Bit-width for outlier channels (only used when variant="outlier").
-            normal_bits: Bit-width for normal channels (only used when variant="outlier").
-            num_outlier_channels: Number of outlier channels (only used when variant="outlier").
-            outlier_mode: "static" or "calibration" (only used when variant="outlier").
-            use_bitpack: If True, pack indices into fewer bytes for real memory savings.
-                         Disabled for "outlier" variant (mixed bit-widths) and "prod" variant
-                         (QJL signs are already int8).
-        """
         self.num_layers = num_layers
         self.head_dim = head_dim
         self.bits = bits
         self.variant = variant
         self.device = device
         self.dtype = dtype
-        # Bit-packing is supported for mse variant (uniform bit-width indices).
-        # Outlier variant has mixed bit-widths per channel, prod has extra QJL signs.
         self.use_bitpack = use_bitpack and variant == "mse"
 
-        # Create quantizer
-        if variant == "outlier":
-            self.quantizer = OutlierAwareTurboQuant(
-                head_dim=head_dim,
-                outlier_bits=outlier_bits,
-                normal_bits=normal_bits,
-                num_outlier_channels=num_outlier_channels,
-                outlier_mode=outlier_mode,
-                seed=seed,
-                device=device,
-                dtype=dtype,
-            )
-        elif variant == "prod":
-            self.quantizer = TurboQuantProd(
-                head_dim=head_dim,
-                bits=bits,
-                seed=seed,
-                device=device,
-                dtype=dtype,
-            )
-        else:
-            self.quantizer = TurboQuantMSE(
-                head_dim=head_dim,
-                bits=bits,
-                seed=seed,
-                device=device,
-                dtype=dtype,
-            )
+        # Shared quantizer (rotation matrix + codebook are the same across layers)
+        self.quantizer = _make_quantizer(
+            variant, head_dim, bits, seed, device, dtype,
+            outlier_bits, normal_bits, num_outlier_channels, outlier_mode,
+        )
 
-        # Storage for compressed KV per layer
-        # Each entry is a dict with quantized components
-        self._key_cache: list[dict | None] = [None] * num_layers
-        self._value_cache: list[dict | None] = [None] * num_layers
+        # Create layers — all share the same quantizer
+        self.layers: list[TurboQuantLayer] = [
+            TurboQuantLayer(self.quantizer, head_dim, bits, variant, self.use_bitpack)
+            for _ in range(num_layers)
+        ]
+
         self._seen_tokens = 0
+        # Used by Cache protocol for lazy layer creation
+        self.layer_class_to_replicate = None
 
     def update(
         self,
@@ -101,130 +266,106 @@ class TurboQuantCache:
         value_states: torch.Tensor,
         layer_idx: int,
         cache_kwargs: dict | None = None,
+        **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Quantize and store new key/value states, return full dequantized cache.
-
-        Args:
-            key_states: New keys [batch, num_kv_heads, seq_len, head_dim].
-            value_states: New values [batch, num_kv_heads, seq_len, head_dim].
-            layer_idx: Which transformer layer this belongs to.
-            cache_kwargs: Unused, kept for API compatibility.
-
-        Returns:
-            (keys, values) — full dequantized cache for this layer including new tokens.
-        """
         if layer_idx == 0:
             self._seen_tokens += key_states.shape[2]
 
-        # Quantize the new tokens
-        new_key_q = self._quantize_tensor(key_states)
-        new_val_q = self._quantize_tensor(value_states)
+        # Extend layers if needed (lazy init for models that don't declare num_layers upfront)
+        while len(self.layers) <= layer_idx:
+            self.layers.append(
+                TurboQuantLayer(self.quantizer, self.head_dim, self.bits, self.variant, self.use_bitpack)
+            )
 
-        # Append to existing cache
-        self._key_cache[layer_idx] = self._append_quantized(self._key_cache[layer_idx], new_key_q)
-        self._value_cache[layer_idx] = self._append_quantized(self._value_cache[layer_idx], new_val_q)
-
-        # Return full dequantized cache
-        full_keys = self._dequantize_cache(self._key_cache[layer_idx])
-        full_values = self._dequantize_cache(self._value_cache[layer_idx])
-
-        return full_keys, full_values
+        return self.layers[layer_idx].update(key_states, value_states)
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
-        if self._key_cache[layer_idx] is None:
+        if layer_idx >= len(self.layers):
             return 0
-        return self._key_cache[layer_idx]["indices"].shape[2]
+        return self.layers[layer_idx].get_seq_length()
 
     def get_max_cache_length(self) -> Optional[int]:
         return None
+
+    def get_max_cache_shape(self, layer_idx: int = 0) -> int:
+        if layer_idx >= len(self.layers):
+            return -1
+        return self.layers[layer_idx].get_max_cache_shape()
+
+    def get_mask_sizes(self, query_length: int, layer_idx: int = 0) -> tuple[int, int]:
+        if layer_idx >= len(self.layers):
+            return query_length, 0
+        return self.layers[layer_idx].get_mask_sizes(query_length)
 
     def get_usable_length(self, new_seq_length: int, layer_idx: int = 0) -> int:
         return self.get_seq_length(layer_idx)
 
     def reorder_cache(self, beam_idx: torch.Tensor) -> None:
-        """Reorder cache for beam search."""
-        for layer_idx in range(self.num_layers):
-            if self._key_cache[layer_idx] is not None:
-                self._key_cache[layer_idx] = self._reorder_quantized(
-                    self._key_cache[layer_idx], beam_idx
-                )
-                self._value_cache[layer_idx] = self._reorder_quantized(
-                    self._value_cache[layer_idx], beam_idx
-                )
+        for layer in self.layers:
+            layer.reorder_cache(beam_idx)
+
+    def crop(self, max_length: int) -> None:
+        for layer in self.layers:
+            layer.crop(max_length)
+
+    def reset(self) -> None:
+        for layer in self.layers:
+            layer.reset()
+        self._seen_tokens = 0
+
+    def batch_repeat_interleave(self, repeats: int) -> None:
+        for layer in self.layers:
+            layer.batch_repeat_interleave(repeats)
+
+    def batch_select_indices(self, indices: torch.Tensor) -> None:
+        for layer in self.layers:
+            layer.batch_select_indices(indices)
 
     @property
     def seen_tokens(self) -> int:
         return self._seen_tokens
 
+    @property
+    def is_initialized(self) -> bool:
+        return len(self.layers) > 0 and all(layer.is_initialized for layer in self.layers)
+
+    @property
+    def is_sliding(self) -> list[bool]:
+        return [False] * len(self.layers)
+
+    @property
+    def is_compileable(self) -> bool:
+        return False
+
+    @property
+    def max_batch_size(self) -> int:
+        return 0
+
+    @property
+    def max_cache_len(self) -> int:
+        return 0
+
+    def offload(self, layer_idx: int, only_non_sliding: bool = True) -> None:
+        pass
+
+    def prefetch(self, layer_idx: int, only_non_sliding: bool = True) -> None:
+        pass
+
+    def early_initialization(self, *args, **kwargs) -> None:
+        pass
+
     def __len__(self) -> int:
-        return sum(1 for c in self._key_cache if c is not None)
+        return len(self.layers)
 
     def __getitem__(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return dequantized (keys, values) for a layer."""
-        if self._key_cache[layer_idx] is None:
-            raise IndexError(f"Layer {layer_idx} has no cached data")
-        keys = self._dequantize_cache(self._key_cache[layer_idx])
-        values = self._dequantize_cache(self._value_cache[layer_idx])
-        return keys, values
+        layer = self.layers[layer_idx]
+        return layer.keys, layer.values
 
     def __iter__(self):
-        for layer_idx in range(self.num_layers):
-            if self._key_cache[layer_idx] is not None:
-                yield self[layer_idx]
-
-    # --- Internal helpers ---
-
-    def _quantize_tensor(self, x: torch.Tensor) -> dict:
-        """Quantize a tensor and return a dict of compressed components."""
-        if self.variant == "prod":
-            mse_idx, mse_norms, qjl_signs, res_norms = self.quantizer.quantize(x)
-            return {
-                "indices": mse_idx,
-                "norms": mse_norms,
-                "qjl_signs": qjl_signs,
-                "residual_norms": res_norms,
-            }
-        else:
-            # Works for both "mse" and "outlier" — both return (indices, norms)
-            indices, norms = self.quantizer.quantize(x)
-            if self.use_bitpack:
-                indices = pack(indices, self.bits)
-            return {"indices": indices, "norms": norms}
-
-    def _dequantize_cache(self, cache_dict: dict) -> torch.Tensor:
-        """Dequantize a compressed cache dict back to a full tensor."""
-        if self.variant == "prod":
-            return self.quantizer.dequantize(
-                cache_dict["indices"],
-                cache_dict["norms"],
-                cache_dict["qjl_signs"],
-                cache_dict["residual_norms"],
-            )
-        else:
-            indices = cache_dict["indices"]
-            if self.use_bitpack:
-                indices = unpack(indices, self.bits, self.head_dim)
-            return self.quantizer.dequantize(indices, cache_dict["norms"])
-
-    def _append_quantized(self, existing: dict | None, new: dict) -> dict:
-        """Concatenate quantized representations along the sequence dimension (dim=2)."""
-        if existing is None:
-            return new
-        result = {}
-        for key in new:
-            result[key] = torch.cat([existing[key], new[key]], dim=2)
-        return result
-
-    def _reorder_quantized(self, cache_dict: dict, beam_idx: torch.Tensor) -> dict:
-        """Reorder batch dimension for beam search."""
-        return {key: val.index_select(0, beam_idx) for key, val in cache_dict.items()}
+        for layer in self.layers:
+            yield layer.keys, layer.values, None  # None = no sliding window tensor
 
     def memory_usage_bytes(self, layer_idx: int = 0) -> int:
-        """Estimate memory usage of the compressed cache for one layer."""
-        if self._key_cache[layer_idx] is None:
+        if layer_idx >= len(self.layers):
             return 0
-        total = 0
-        for cache in [self._key_cache[layer_idx], self._value_cache[layer_idx]]:
-            for val in cache.values():
-                total += val.nelement() * val.element_size()
-        return total
+        return self.layers[layer_idx].memory_usage_bytes()

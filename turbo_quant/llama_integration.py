@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import torch
-from typing import Optional
 
 from turbo_quant.kv_cache import TurboQuantCache
 
 
-def apply_turbo_quant_to_llama(
+def create_turbo_quant_cache(
     model,
     bits: int = 3,
     variant: str = "mse",
@@ -17,14 +16,12 @@ def apply_turbo_quant_to_llama(
     normal_bits: int = 2,
     num_outlier_channels: int = 32,
     outlier_mode: str = "static",
-) -> None:
-    """Monkey-patch a HuggingFace LlamaForCausalLM to use TurboQuant KV cache.
-
-    After calling this, model.generate() and manual forward passes will
-    automatically compress the KV cache using TurboQuant.
+    use_bitpack: bool = True,
+) -> TurboQuantCache:
+    """Create a TurboQuantCache sized for a given HuggingFace model.
 
     Args:
-        model: A LlamaForCausalLM (or similar) model instance.
+        model: A HuggingFace model (e.g., LlamaForCausalLM).
         bits: Quantization bit-width (for "mse" and "prod" variants).
         variant: "mse", "prod", or "outlier".
         seed: Random seed for quantizer initialization.
@@ -32,6 +29,10 @@ def apply_turbo_quant_to_llama(
         normal_bits: Bit-width for normal channels (variant="outlier" only).
         num_outlier_channels: Number of outlier channels (variant="outlier" only).
         outlier_mode: "static" or "calibration" (variant="outlier" only).
+        use_bitpack: Whether to enable bit-packing for memory savings.
+
+    Returns:
+        A TurboQuantCache instance configured for the model.
     """
     config = model.config
     num_layers = config.num_hidden_layers
@@ -39,66 +40,20 @@ def apply_turbo_quant_to_llama(
     device = next(model.parameters()).device
     dtype = next(model.parameters()).dtype
 
-    # Store quantizer config on the model for cache creation
-    model._turbo_quant_config = {
-        "num_layers": num_layers,
-        "head_dim": head_dim,
-        "bits": bits,
-        "variant": variant,
-        "seed": seed,
-        "device": device,
-        "dtype": dtype,
-        "outlier_bits": outlier_bits,
-        "normal_bits": normal_bits,
-        "num_outlier_channels": num_outlier_channels,
-        "outlier_mode": outlier_mode,
-    }
-
-    # Patch the model's _get_cache or prepare_inputs_for_generation
-    _patch_prepare_inputs(model)
-
-
-def create_turbo_quant_cache(model) -> TurboQuantCache:
-    """Create a TurboQuantCache from a patched model's config.
-
-    Args:
-        model: A model previously patched with apply_turbo_quant_to_llama().
-
-    Returns:
-        A new TurboQuantCache instance.
-    """
-    cfg = model._turbo_quant_config
     return TurboQuantCache(
-        num_layers=cfg["num_layers"],
-        head_dim=cfg["head_dim"],
-        bits=cfg["bits"],
-        variant=cfg["variant"],
-        seed=cfg["seed"],
-        device=cfg["device"],
-        dtype=cfg["dtype"],
-        outlier_bits=cfg["outlier_bits"],
-        normal_bits=cfg["normal_bits"],
-        num_outlier_channels=cfg["num_outlier_channels"],
-        outlier_mode=cfg["outlier_mode"],
+        num_layers=num_layers,
+        head_dim=head_dim,
+        bits=bits,
+        variant=variant,
+        seed=seed,
+        device=device,
+        dtype=dtype,
+        outlier_bits=outlier_bits,
+        normal_bits=normal_bits,
+        num_outlier_channels=num_outlier_channels,
+        outlier_mode=outlier_mode,
+        use_bitpack=use_bitpack,
     )
-
-
-def _patch_prepare_inputs(model) -> None:
-    """Patch prepare_inputs_for_generation to inject TurboQuantCache."""
-    original_prepare = model.prepare_inputs_for_generation
-
-    def patched_prepare(input_ids, past_key_values=None, **kwargs):
-        # On first call (no cache yet), create our TurboQuantCache
-        if past_key_values is None:
-            past_key_values = create_turbo_quant_cache(model)
-
-        return original_prepare(
-            input_ids,
-            past_key_values=past_key_values,
-            **kwargs,
-        )
-
-    model.prepare_inputs_for_generation = patched_prepare
 
 
 def generate_with_turbo_quant(
@@ -113,12 +68,13 @@ def generate_with_turbo_quant(
     normal_bits: int = 2,
     num_outlier_channels: int = 32,
     outlier_mode: str = "static",
+    use_bitpack: bool = True,
     **generate_kwargs,
 ) -> str:
-    """Convenience function: generate text with TurboQuant-compressed KV cache.
+    """Generate text with TurboQuant-compressed KV cache.
 
     Args:
-        model: HuggingFace LlamaForCausalLM.
+        model: HuggingFace LlamaForCausalLM (or compatible).
         tokenizer: Corresponding tokenizer.
         prompt: Input text.
         max_new_tokens: Maximum tokens to generate.
@@ -129,12 +85,13 @@ def generate_with_turbo_quant(
         normal_bits: Bit-width for normal channels (variant="outlier" only).
         num_outlier_channels: Number of outlier channels (variant="outlier" only).
         outlier_mode: "static" or "calibration" (variant="outlier" only).
+        use_bitpack: Whether to enable bit-packing.
         **generate_kwargs: Additional kwargs passed to model.generate().
 
     Returns:
         Generated text string.
     """
-    apply_turbo_quant_to_llama(
+    cache = create_turbo_quant_cache(
         model,
         bits=bits,
         variant=variant,
@@ -143,12 +100,11 @@ def generate_with_turbo_quant(
         normal_bits=normal_bits,
         num_outlier_channels=num_outlier_channels,
         outlier_mode=outlier_mode,
+        use_bitpack=use_bitpack,
     )
 
     device = next(model.parameters()).device
     inputs = tokenizer(prompt, return_tensors="pt").to(device)
-
-    cache = create_turbo_quant_cache(model)
 
     with torch.no_grad():
         outputs = model.generate(
