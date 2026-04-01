@@ -341,9 +341,16 @@ Packs b-bit indices into uint8 bytes using vectorized torch operations:
 - Compression vs FP16: 7.1x at 2-bit, 4.9x at 3-bit, 3.8x at 4-bit
 - Not yet supported for outlier (mixed bit-widths) and prod (extra QJL signs) variants
 
+### End-to-end generation — DONE
+Verified on Llama-3.1-8B-Instruct (30 tokens, greedy decoding):
+- All variants (2/3/4-bit MSE) produce coherent, factually correct text
+- Quantize/dequantize overhead negligible vs baseline (~0-2%)
+- Rewrote kv_cache.py to implement transformers 5.x Cache protocol (TurboQuantLayer + TurboQuantCache)
+
 ## Remaining Work
 
+- **TTNN port (Phase 1)**: Compose TurboQuant from existing TTNN ops (matmul, embedding, eltwise) for on-device quantization. Key files: `turbo_quant/ttnn_integration.py` (new), `models/tt_transformers/tt/attention.py` (modify cache setup + decode path). See detailed plan at `.claude/plans/purrfect-sprouting-locket.md`.
+- **TTNN port (Phase 1.5 — SDPA kernel awareness)**: The SDPA kernel (`ttnn/cpp/ttnn/operations/transformer/sdpa/`) will likely need changes to read compressed KV directly instead of dequantized BF16. This eliminates the dequantize → DRAM → SDPA round-trip and is where the real memory bandwidth win comes from. Deferred but the compressed storage format in Phase 1 must be SDPA-kernel-friendly (tile-aligned, easy to unpack in a reader kernel).
+- **TTNN port (Phase 2)**: Fused device kernels for quantize/dequantize, and ultimately a fused quantized SDPA that dequantizes on-the-fly during attention computation.
 - **Bit-packing for outlier/prod variants**: Extend packing to handle mixed bit-widths (outlier) and QJL sign tensors (prod)
-- **End-to-end generation test**: Run `generate_with_turbo_quant()` on Llama-3.1-8B with actual text generation — requires updating `llama_integration.py` for transformers 5.x `DynamicCache` API
-- **LongBench evaluation**: Full LongBench suite to reproduce paper numbers (49.44 at 2.5-bit, 50.06 at 3.5-bit)
-- **TTNN port**: Implement TurboQuant kernels for Tenstorrent hardware
+- **LongBench evaluation**: Full LongBench suite to reproduce paper numbers
