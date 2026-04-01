@@ -519,7 +519,8 @@ Two sub-steps:
 - `attention.py`: removed `pos_scalar = ttnn.to_torch(current_pos)`, pass device tensor through
 - **Result: 130.0 ms/tok** (was 167ms A1) — ~37ms improvement from eliminating norm CPU
   roundtrip (to_torch → CPU scatter → from_torch × 32 layers) + prefix slice overhead
-- Next: enable TTNN trace in eval_e2e.py to eliminate ~3200 dispatch calls → target ~33-40ms/tok
+- **Trace result: 71ms/tok** (was 130ms no-trace A2) — ~2.4× faster than A1 baseline (167ms)
+  eval_e2e.py: warmup → begin_trace_capture → end_trace_capture → copy_host_to_device + execute_trace per step
 
 **Option B — Fused quantized SDPA reader (maximum performance)**
 
