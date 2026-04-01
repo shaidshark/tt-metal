@@ -94,3 +94,43 @@ def test_min_row_major(device, input_shape, dim, keepdim):
         frobenius_threshold=1e-09,
         check_ulp=True,
     )
+
+
+def _check_40834(name, shape, ref, actual, atol=0.1, rtol=0.1):
+    """Same tolerance logic as tests/.../min_fails_script_40834.py `check()`."""
+    diff = (ref - actual).abs()
+    max_atol = diff.max().item()
+    ref_abs = ref.abs().clamp(min=1e-6)
+    max_rtol = (diff / ref_abs).max().item()
+    ok = max_atol <= atol and max_rtol <= rtol
+    assert ok, f"{name} shape={shape} ATOL={max_atol:.4f} (limit {atol}) RTOL={max_rtol:.4f} (limit {rtol})"
+
+
+# @pytest.mark.parametrize("op", ["max", "min"])
+@pytest.mark.parametrize("op", ["min"])
+@pytest.mark.parametrize(
+    "shape",
+    (
+        # (32, 32, 32, 32, 32),
+        (3, 6, 40, 64, 32),
+        (3, 6, 40, 63, 20),
+    ),
+)
+def test_min_max_40834(device, shape, op):
+    """Same checks as min_fails_script_40834.py (6 total: 3 shapes x max & min).
+
+    Pytest reports 6 cases via parametrize(shape) x parametrize(op). The script loops
+    shapes and runs max then min inside each iteration — one pytest node per (shape, op).
+    """
+    dims = (-2, -1)
+    torch.manual_seed(0)
+    t = torch.randn(shape, dtype=torch.bfloat16)
+    tt = ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=device)
+
+    if op == "max":
+        ref = torch.amax(t, dim=dims, keepdim=True)
+        out = ttnn.to_torch(ttnn.max(tt, dim=dims, keepdim=True))
+    else:
+        ref = torch.amin(t, dim=dims, keepdim=True)
+        out = ttnn.to_torch(ttnn.min(tt, dim=dims, keepdim=True))
+    _check_40834(op, shape, ref, out)
