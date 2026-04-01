@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 
 import ttnn
-from tests.ttnn.utils_for_testing import assert_with_pcc, assert_with_ulp
+from tests.ttnn.utils_for_testing import assert_with_pcc, assert_with_ulp, skip_with_llk_assert
 from models.common.utility_functions import torch_random
 
 
@@ -525,6 +525,7 @@ def test_softmax_accuracy(device, shape, fp32_acc_en, math_approx_mode, expected
     assert_with_ulp(torch_output, output_torch, expected_ulp)
 
 
+@skip_with_llk_assert("Code size is too large for LLK asserts enabled.")
 @pytest.mark.parametrize(
     "Wt",
     [
