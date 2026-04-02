@@ -7,9 +7,10 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.common.utility_functions import skip_with_llk_assert
 from models.demos.deepseek_v3.tests.unit.utils import run_test
 from models.demos.deepseek_v3.utils.config_helpers import COMPUTE_KERNEL_CONFIG_LOFI, create_sharded_norm_config
-from tests.ttnn.utils_for_testing import assert_with_pcc, skip_with_llk_assert
+from tests.ttnn.utils_for_testing import assert_with_pcc
 
 # =============================================================================
 # Reference tests for distributed RMSNorm operations

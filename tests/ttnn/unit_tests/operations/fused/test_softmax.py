@@ -8,8 +8,8 @@ import torch
 import torch.nn.functional as F
 
 import ttnn
-from tests.ttnn.utils_for_testing import assert_with_pcc, assert_with_ulp, skip_with_llk_assert
-from models.common.utility_functions import torch_random
+from tests.ttnn.utils_for_testing import assert_with_pcc, assert_with_ulp
+from models.common.utility_functions import torch_random, skip_with_llk_assert
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 0}], indirect=True)
