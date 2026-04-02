@@ -8,6 +8,7 @@
 #include "api/compute/reduce.h"
 #include "api/compute/pack_untilize.h"
 #include "internal/circular_buffer_interface.h"
+#include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 
 // Push 1 stick or partial stick to a cb (a (partial) stick consists of num_pages pages, in our case, size of a page is
 // the width of a tile (setup in program factory))
@@ -25,8 +26,11 @@ inline void llk_push_pages_bilinear(const std::int32_t operand, const std::int32
 
 template <uint32_t tiles_per_reduction, uint32_t unpA_face_r_dim>
 inline void reduce_h_fused(const uint32_t in_cb_id, const uint32_t in_scalar_cb_id, const uint32_t out_cb_id) {
+    experimental::CB in_cb(in_cb_id);
+    experimental::CB scalar_cb(in_scalar_cb_id);
+
     tile_regs_acquire();
-    cb_wait_front(in_cb_id, 4);
+    in_cb.wait_front(4);
 
     // Template parameters for unpack_tilizeA_B_block:
     constexpr bool use_neginf_srcA = false;  // Don't use negative infinity for source A
@@ -43,7 +47,7 @@ inline void reduce_h_fused(const uint32_t in_cb_id, const uint32_t in_scalar_cb_
     for (uint32_t c_i = 0; c_i < tiles_per_reduction; ++c_i) {
         reduce_tile_math(c_i, num_faces);  // Reduce the 2 faces (containing 4 rows for bilinear interpolation)
     }
-    cb_pop_front(in_cb_id, 4);
+    in_cb.pop_front(4);
 
     tile_regs_wait();
     tile_regs_commit();
@@ -90,14 +94,15 @@ void kernel_main() {
     pack_untilize_dest_init<max_tiles_per_iter>(out_cb_id, 1, num_faces); /* pack 1 row (1x32) from 2 faces */
     for (uint32_t i = 0; i < nsticks_per_core_by_nblocks; i++) {
         const uint32_t cb_id = (i % 2 == 0) ? tilize_reduce_cb_0 : tilize_reduce_cb_1;
-        const uint32_t scalar_cb_id = (i % 2 == 0) ? in_scalar_cb_id1 : in_scalar_cb_id2;
+        const uint32_t cur_scalar_cb_id = (i % 2 == 0) ? in_scalar_cb_id1 : in_scalar_cb_id2;
+        experimental::CB cur_scalar_cb(cur_scalar_cb_id);
 
         for (uint32_t j = 0; j < blocks - 1; j++) {
             // Wait for the core to push data in cb
-            reduce_h_fused<max_tiles_per_iter, window_size_hw>(cb_id, scalar_cb_id, out_cb_id);
-            cb_pop_front(scalar_cb_id, 1);
+            reduce_h_fused<max_tiles_per_iter, window_size_hw>(cb_id, cur_scalar_cb_id, out_cb_id);
+            cur_scalar_cb.pop_front(1);
         }
-        reduce_h_fused<partial_iter_output_tiles, window_size_hw>(cb_id, scalar_cb_id, out_cb_id);
-        cb_pop_front(scalar_cb_id, 1);
+        reduce_h_fused<partial_iter_output_tiles, window_size_hw>(cb_id, cur_scalar_cb_id, out_cb_id);
+        cur_scalar_cb.pop_front(1);
     }
 }  // void kernel_main()

@@ -18,6 +18,7 @@
 
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/eltwise_binary.h"
+#include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 
 #define DEBUG_PRINT 0
 
@@ -33,50 +34,56 @@ inline void eltwise_mul_and_add_block_v2(
     uint32_t block_num_tiles,
     uint32_t idx,
     uint32_t total_blocks) {
+    experimental::CB in0_cb(in0_cb_id);
+    experimental::CB in1_cb(in1_cb_id);
+    experimental::CB mul_partials_cb(eltwise_mul_partials_cb_cb_id);
+    experimental::CB temp_cb(temp_sum_cb);
+    experimental::CB out_cb(out_cb_id);
+
     uint32_t last_block_idx = total_blocks - 1;
     for (uint32_t i = 0; i < block_num_tiles; i++) {
-        cb_wait_front(in1_cb_id, 1);
-        cb_wait_front(in0_cb_id, 1);
-        cb_reserve_back(eltwise_mul_partials_cb_cb_id, 1);
+        in1_cb.wait_front(1);
+        in0_cb.wait_front(1);
+        mul_partials_cb.reserve_back(1);
         mul_tiles_init(in0_cb_id, in1_cb_id);
         ACQ();
         mul_tiles(in0_cb_id, in1_cb_id, 0, 0, 0);
         pack_tile(0, eltwise_mul_partials_cb_cb_id);
         REL();
-        cb_push_back(eltwise_mul_partials_cb_cb_id, 1);
-        cb_pop_front(in0_cb_id, 1);
-        cb_pop_front(in1_cb_id, 1);
+        mul_partials_cb.push_back(1);
+        in0_cb.pop_front(1);
+        in1_cb.pop_front(1);
         if (idx == 0) {
             copy_tile_to_dst_init_short(eltwise_mul_partials_cb_cb_id);
             ACQ();
-            cb_wait_front(eltwise_mul_partials_cb_cb_id, 1);
-            cb_reserve_back(out_cb_id, 1);
+            mul_partials_cb.wait_front(1);
+            out_cb.reserve_back(1);
             copy_tile(eltwise_mul_partials_cb_cb_id, 0, 0);
             pack_tile(0, out_cb_id);
             REL();
-            cb_push_back(out_cb_id, 1);
-            cb_pop_front(eltwise_mul_partials_cb_cb_id, 1);
+            out_cb.push_back(1);
+            mul_partials_cb.pop_front(1);
         } else {
             add_tiles_init(eltwise_mul_partials_cb_cb_id, out_cb_id);
-            cb_wait_front(eltwise_mul_partials_cb_cb_id, 1);
-            cb_wait_front(out_cb_id, 1);
+            mul_partials_cb.wait_front(1);
+            out_cb.wait_front(1);
             ACQ();
             add_tiles(eltwise_mul_partials_cb_cb_id, out_cb_id, 0, 0, 0);
             pack_tile(0, temp_sum_cb);
             REL();
-            cb_push_back(temp_sum_cb, 1);
-            cb_pop_front(eltwise_mul_partials_cb_cb_id, 1);
-            cb_pop_front(out_cb_id, 1);
+            temp_cb.push_back(1);
+            mul_partials_cb.pop_front(1);
+            out_cb.pop_front(1);
 
             copy_tile_to_dst_init_short(temp_sum_cb);
             ACQ();
-            cb_wait_front(temp_sum_cb, 1);
-            cb_reserve_back(out_cb_id, 1);
+            temp_cb.wait_front(1);
+            out_cb.reserve_back(1);
             copy_tile(temp_sum_cb, 0, 0);
             pack_tile(0, out_cb_id);
             REL();
-            cb_push_back(out_cb_id, 1);
-            cb_pop_front(temp_sum_cb, 1);
+            out_cb.push_back(1);
+            temp_cb.pop_front(1);
         }
     }
 }
