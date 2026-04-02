@@ -467,17 +467,16 @@ class GemmaMLPTTNN:
             chunk_end = min(chunk_start + self.chunk_size, seq_len)
             actual_chunk_size = chunk_end - chunk_start
 
-            # Pad last chunk to tile alignment if needed
-            needs_chunk_padding = actual_chunk_size < self.chunk_size
-            padded_chunk_size = self.chunk_size if needs_chunk_padding else actual_chunk_size
+            # Pad to nearest tile boundary (32) only if needed — NOT to chunk_size
+            tile_aligned_size = ((actual_chunk_size + 31) // 32) * 32
+            needs_tile_padding = tile_aligned_size > actual_chunk_size
 
             # Slice input chunk (always 4D)
             x_chunk = ttnn.slice(x, [0, 0, chunk_start, 0], [batch_size, 1, chunk_end, hidden])
 
-            # Pad chunk if needed for tile alignment
-            # Move to DRAM for multicore pad support (avoids L1 fallback warning)
-            if needs_chunk_padding:
-                pad_amount = padded_chunk_size - actual_chunk_size
+            # Pad to tile alignment only (not chunk_size)
+            if needs_tile_padding:
+                pad_amount = tile_aligned_size - actual_chunk_size
                 x_chunk = ttnn.to_memory_config(x_chunk, ttnn.DRAM_MEMORY_CONFIG)
                 x_chunk = ttnn.pad(x_chunk, padding=((0, 0), (0, 0), (0, pad_amount), (0, 0)), value=0.0)
 
@@ -503,8 +502,8 @@ class GemmaMLPTTNN:
             )
             ttnn.deallocate(hidden_out)
 
-            # Slice back to actual size if padded
-            if needs_chunk_padding:
+            # Slice back to actual size if tile-padded
+            if needs_tile_padding:
                 output_chunk = ttnn.slice(output_chunk, [0, 0, 0, 0], [batch_size, 1, actual_chunk_size, hidden])
 
             output_chunks.append(output_chunk)
