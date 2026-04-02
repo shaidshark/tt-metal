@@ -365,12 +365,14 @@ class GemmaMLPTTNN:
         self.config = config
         self.device = device
 
-        # Convert weights to TTNN if they're PyTorch tensors
+        # Use bfloat8_b for small models (expert=1024), bfloat16 for large (VLM=2048)
+        mlp_dtype = ttnn.bfloat8_b if config.width <= 1024 else ttnn.bfloat16
+
         def to_ttnn(w):
             if isinstance(w, torch.Tensor):
                 return ttnn.from_torch(
-                    w.T.contiguous(),  # Transpose for linear
-                    dtype=ttnn.bfloat8_b,
+                    w.T.contiguous(),
+                    dtype=mlp_dtype,
                     layout=ttnn.TILE_LAYOUT,
                     device=device,
                 )
@@ -383,7 +385,7 @@ class GemmaMLPTTNN:
             fused = torch.cat([gate_w, up_w], dim=0)  # [2*mlp_dim, hidden]
             self.fused_gate_up = ttnn.from_torch(
                 fused.T.contiguous(),
-                dtype=ttnn.bfloat8_b,
+                dtype=mlp_dtype,
                 layout=ttnn.TILE_LAYOUT,
                 device=device,
             )
