@@ -125,27 +125,32 @@ inline constexpr bool is_fp32_compare_v = is_fp32_equal_compare_v<Op> || is_fp32
 
 template <SfpuType RELATIONAL_OP, std::enable_if_t<is_fp32_equal_compare_v<RELATIONAL_OP>, int> = 0>
 sfpi_inline sfpi::vFloat binary_comp_fp32_equal_mask(sfpi::vFloat in0, sfpi::vFloat in1) {
-    sfpi::vFloat TRUE;
-    sfpi::vFloat FALSE;
+    sfpi::vFloat kTrue;
+    sfpi::vFloat kFalse;
     if constexpr (RELATIONAL_OP == SfpuType::eq) {
-        TRUE = 1.0f;
-        FALSE = 0.0f;
+        kTrue = 1.0f;
+        kFalse = 0.0f;
     } else {
-        TRUE = 0.0f;
-        FALSE = 1.0f;
+        kTrue = 0.0f;
+        kFalse = 1.0f;
     }
-    sfpi::vFloat mask = FALSE;
+    sfpi::vFloat mask = kFalse;
     sfpi::vInt in0_bits = sfpi::reinterpret<sfpi::vInt>(in0);
     sfpi::vInt in1_bits = sfpi::reinterpret<sfpi::vInt>(in1);
     sfpi::vInt in0_abs = in0_bits & 0x7FFFFFFF;
     sfpi::vInt in1_abs = in1_bits & 0x7FFFFFFF;
 
     // Note: In Blackhole, (-0.0 != 0.0); (in0_abs == 0 && in1_abs == 0) fixes ±0.
-    // Identical +inf/-inf bit patterns: eq true, ne false. Apply before NaN strip so ne is not
-    // confused with unordered NaN (NaN lanes cleared below).
-    v_if((in0 == in1) || (in0_abs == 0 && in1_abs == 0) || ((in0_bits == in1_bits) && is_inf(in0_abs))) { mask = TRUE; }
-    v_endif;
-    v_if(is_nan(in0_abs) || is_nan(in1_abs)) { mask = FALSE; }
+    // Identical +inf/-inf bit patterns: eq true, ne false. Apply before NaN strip so `ne` is not
+    // confused with unordered NaN (NaN lanes are forced to false for `eq` and true for `ne` below,
+    // matching IEEE/torch semantics).
+    v_if(
+        (in0 == in1) ||                                 // Handle equal values
+        (in0_abs == 0 && in1_abs == 0) ||               // Handle ±0.0
+        ((in0_bits == in1_bits) && is_inf(in0_abs))) {  // Handle +inf/-inf bit patterns
+        mask = kTrue;
+    }
+    v_if(is_nan(in0_abs) || is_nan(in1_abs)) { mask = kFalse; }
     v_endif;
     return mask;
 }
@@ -214,18 +219,10 @@ inline void calculate_binary_comp_fp32(const uint dst_index_in0, const uint dst_
         sfpi::vFloat in1 = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
         sfpi::vFloat result = 0.0f;
 
-        if constexpr (RELATIONAL_OP == SfpuType::eq) {
-            result = binary_comp_fp32_equal_mask<SfpuType::eq>(in0, in1);
-        } else if constexpr (RELATIONAL_OP == SfpuType::ne) {
-            result = binary_comp_fp32_equal_mask<SfpuType::ne>(in0, in1);
-        } else if constexpr (RELATIONAL_OP == SfpuType::lt) {
-            result = binary_comp_fp32_ordered_mask<SfpuType::lt>(in0, in1);
-        } else if constexpr (RELATIONAL_OP == SfpuType::gt) {
-            result = binary_comp_fp32_ordered_mask<SfpuType::gt>(in0, in1);
-        } else if constexpr (RELATIONAL_OP == SfpuType::le) {
-            result = binary_comp_fp32_ordered_mask<SfpuType::le>(in0, in1);
-        } else if constexpr (RELATIONAL_OP == SfpuType::ge) {
-            result = binary_comp_fp32_ordered_mask<SfpuType::ge>(in0, in1);
+        if constexpr (is_fp32_equal_compare_v<RELATIONAL_OP>) {
+            result = binary_comp_fp32_equal_mask<RELATIONAL_OP>(in0, in1);
+        } else {
+            result = binary_comp_fp32_ordered_mask<RELATIONAL_OP>(in0, in1);
         }
 
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;

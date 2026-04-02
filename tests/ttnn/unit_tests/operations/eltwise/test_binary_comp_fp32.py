@@ -17,6 +17,7 @@ _SPECIAL_FP32_GRID = torch.tensor(
         -0.0,
         1.0,
         -1.0,
+        6573.837573,
         float("inf"),
         float("-inf"),
         float("nan"),

@@ -170,39 +170,31 @@ OpConfig::OpConfig(BinaryOpType binary_op_type, std::in_place_type_t<EnumT>, std
             }
             break;
         case BinaryOpType::LT:
-            if (is_sfpu_op() && dtype == DataType::FLOAT32) {
+            if ((is_sfpu_op() && dtype == DataType::FLOAT32) || dtype == DataType::INT32) {
                 binary_op = SfpuBinaryOp::LT;
-            } else if (dtype != DataType::INT32) {
-                postprocess = unary::UnaryOpType::LTZ;
             } else {
-                binary_op = SfpuBinaryOp::LT;
+                postprocess = unary::UnaryOpType::LTZ;
             }
             break;
         case BinaryOpType::GT:
-            if (is_sfpu_op() && dtype == DataType::FLOAT32) {
+            if ((is_sfpu_op() && dtype == DataType::FLOAT32) || dtype == DataType::INT32) {
                 binary_op = SfpuBinaryOp::GT;
-            } else if (dtype != DataType::INT32) {
-                postprocess = unary::UnaryOpType::GTZ;
             } else {
-                binary_op = SfpuBinaryOp::GT;
+                postprocess = unary::UnaryOpType::GTZ;
             }
             break;
         case BinaryOpType::GE:
-            if (is_sfpu_op() && dtype == DataType::FLOAT32) {
+            if ((is_sfpu_op() && dtype == DataType::FLOAT32) || dtype == DataType::INT32) {
                 binary_op = SfpuBinaryOp::GE;
-            } else if (dtype != DataType::INT32) {
-                postprocess = unary::UnaryOpType::GEZ;
             } else {
-                binary_op = SfpuBinaryOp::GE;
+                postprocess = unary::UnaryOpType::GEZ;
             }
             break;
         case BinaryOpType::LE:
-            if (is_sfpu_op() && dtype == DataType::FLOAT32) {
+            if ((is_sfpu_op() && dtype == DataType::FLOAT32) || dtype == DataType::INT32) {
                 binary_op = SfpuBinaryOp::LE;
-            } else if (dtype != DataType::INT32) {
-                postprocess = unary::UnaryOpType::LEZ;
             } else {
-                binary_op = SfpuBinaryOp::LE;
+                postprocess = unary::UnaryOpType::LEZ;
             }
             break;
         case BinaryOpType::EQ:
@@ -506,8 +498,16 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
                 return {"le_binary_tile_init();", "le_binary_tile"};
             }
             return {"le_int32_tile_init();", "le_int32_tile"};
-        case EQ: return {"eq_binary_tile_init();", "eq_binary_tile"};
-        case NE: return {"ne_binary_tile_init();", "ne_binary_tile"};
+        case EQ:
+            if (dtype == DataType::FLOAT32) {
+                return {"eq_binary_tile_init();", "eq_binary_tile"};
+            }
+            TT_THROW("SFPU EQ binary tile is only defined for Float32");
+        case NE:
+            if (dtype == DataType::FLOAT32) {
+                return {"ne_binary_tile_init();", "ne_binary_tile"};
+            }
+            TT_THROW("SFPU NE binary tile is only defined for Float32");
         case WHERE: {
             const char* data_format = (dtype == DataType::INT32)     ? "Int32"
                                       : (dtype == DataType::UINT32)  ? "UInt32"
