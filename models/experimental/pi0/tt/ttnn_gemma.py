@@ -465,6 +465,29 @@ class GemmaMLPTTNN:
         # Chunk size must be tile-aligned (multiple of 32)
         self.chunk_size = 256
 
+        # Multicast config for down_proj (1.4x speedup on [256,16384]×[16384,hidden])
+        # Only for large MLP (VLM: mlp_dim=16384)
+        self._down_mc_config = None
+        self._down_hifi4_fp32 = None
+        if config.mlp_dim >= 8192:
+            n_tiles = config.width // 32
+            self._down_mc_config = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+                compute_with_storage_grid_size=(8, 8),
+                in0_block_w=4,
+                out_subblock_h=1,
+                out_subblock_w=1,
+                per_core_M=1,  # 256/32/8 = 1
+                per_core_N=n_tiles // 8,
+                transpose_mcast=False,
+                fused_activation=None,
+            )
+            self._down_hifi4_fp32 = ttnn.WormholeComputeKernelConfig(
+                math_fidelity=ttnn.MathFidelity.HiFi4,
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=True,
+            )
+
     def forward(self, x) -> ttnn.Tensor:
         """
         Forward pass using chunked processing with auto L1 sharding.
@@ -561,10 +584,12 @@ class GemmaMLPTTNN:
             ttnn.deallocate(gate_activated)
             ttnn.deallocate(up)
 
-            # Down projection with LoFi compute
+            # Down projection — use multicast config if available (1.4x speedup for VLM)
             output_chunk = ttnn.linear(
                 hidden_out, self.down_proj, dtype=ttnn.bfloat8_b,
                 memory_config=ttnn.L1_MEMORY_CONFIG,
+                program_config=self._down_mc_config,
+                compute_kernel_config=self._down_hifi4_fp32,
             )
             ttnn.deallocate(hidden_out)
 
