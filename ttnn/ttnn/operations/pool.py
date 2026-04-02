@@ -85,8 +85,15 @@ def global_avg_pool2d(input_tensor, *, memory_config=None, dtype=None):
         padding=(0, 0),
         memory_config=memory_config,
     )
+    # avg_pool2d returns [1,1,1,C] for batch_size==1 and [1,1,N,C] for multi-batch.
+    # Only reshape when the logical shape doesn't already match the target, because
+    # ttnn.reshape recomputes padded shape via compute_padded_shape which can change
+    # tile-aligned padding and break downstream ops (e.g. conv2d sharding).
     if rank == 4:
-        return ttnn.reshape(result, (N, 1, 1, C))
+        target = [N, 1, 1, C]
+        if list(result.shape) != target:
+            return ttnn.reshape(result, target)
+        return result
     elif rank == 3:
         return ttnn.reshape(result, (1, 1, C))
     else:
