@@ -431,12 +431,13 @@ TEST_F(MeshDeviceFixture, TensixComputeUnpackUntilize) {
 Following tests are for Quasar
 *******************************/
 // Pack Untilize tests
-static void run_quasar_pack_untilize_test(IDevice* dev, uint32_t num_tiles_r, uint32_t num_tiles_c) {
+static void run_quasar_pack_untilize_test(
+    IDevice* dev, uint32_t num_tiles_r, uint32_t num_tiles_c, tt::DataFormat data_format = tt::DataFormat::Float16_b) {
     Program program = CreateProgram();
     CoreCoord core = {0, 0};
 
     uint32_t num_tiles = num_tiles_r * num_tiles_c;
-    uint32_t single_tile_size = 2 * 1024;  // BFloat16 tile
+    uint32_t single_tile_size = 2 * 1024;  // 2 bytes/datum * 1024 datums (same for Float16_b and Int16)
     uint32_t dram_buffer_size = single_tile_size * num_tiles;
 
     InterleavedBufferConfig src_config{
@@ -459,7 +460,7 @@ static void run_quasar_pack_untilize_test(IDevice* dev, uint32_t num_tiles_r, ui
         .num_consumers = 1,
         .cap = tt_metal::experimental::dfb::AccessPattern::STRIDED,
         .enable_implicit_sync = true,
-        .data_format = tt::DataFormat::Float16_b};
+        .data_format = data_format};
     tt_metal::experimental::dfb::DataflowBufferConfig l1_output_dfb_config = {
         .entry_size = single_tile_size,
         .num_entries = dfb_num_entries,
@@ -468,7 +469,7 @@ static void run_quasar_pack_untilize_test(IDevice* dev, uint32_t num_tiles_r, ui
         .num_consumers = 1,
         .cap = tt_metal::experimental::dfb::AccessPattern::STRIDED,
         .enable_implicit_sync = true,
-        .data_format = tt::DataFormat::Float16_b};
+        .data_format = data_format};
 
     uint32_t l1_input_dfb = tt_metal::experimental::dfb::CreateDataflowBuffer(program, core, l1_input_dfb_config);
     uint32_t l1_output_dfb = tt_metal::experimental::dfb::CreateDataflowBuffer(program, core, l1_output_dfb_config);
@@ -498,7 +499,17 @@ static void run_quasar_pack_untilize_test(IDevice* dev, uint32_t num_tiles_r, ui
     tt_metal::experimental::dfb::BindDataflowBufferToProducerConsumerKernels(program, l1_input_dfb, reader, compute);
     tt_metal::experimental::dfb::BindDataflowBufferToProducerConsumerKernels(program, l1_output_dfb, compute, writer);
 
-    std::vector<uint32_t> src_vec = create_arange_vector_of_bfloat16(dram_buffer_size, false);
+    // For Int16, pack incrementing 16-bit integers two-per-uint32. gold_standard_untilize
+    // operates on raw uint32_t (rearranges 16-bit slots), so golden comparison works for both.
+    std::vector<uint32_t> src_vec;
+    if (data_format == tt::DataFormat::Int16) {
+        src_vec.resize(dram_buffer_size / sizeof(uint32_t));
+        for (uint32_t i = 0; i < src_vec.size(); i++) {
+            src_vec[i] = (static_cast<uint32_t>(2 * i + 1) << 16) | static_cast<uint32_t>(2 * i);
+        }
+    } else {
+        src_vec = create_arange_vector_of_bfloat16(dram_buffer_size, false);
+    }
     detail::WriteToBuffer(src_dram_buffer, src_vec);
 
     SetRuntimeArgs(program, reader, core, {dram_buffer_src_addr, (uint32_t)0, num_tiles});
@@ -541,6 +552,17 @@ TEST_F(MeshDeviceFixture, TensixComputePackUntilize) {
                 unit_tests::compute::tilize::run_single_core_tilize_program(this->devices_.at(0), test_config);
             }
         }
+    }
+}
+
+TEST_F(MeshDeviceFixture, TensixComputePackUntilizeInt16) {
+    if (this->arch_ != tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Int16 pack untilize is only supported on Quasar";
+    }
+    vector<vector<uint32_t>> num_tiles = {{1, 1}, {1, 2}, {2, 1}, {1, 4}, {2, 2}, {4, 1}};
+    for (auto num_tile : num_tiles) {
+        run_quasar_pack_untilize_test(
+            this->devices_.at(0)->get_devices()[0], num_tile[0], num_tile[1], tt::DataFormat::Int16);
     }
 }
 
