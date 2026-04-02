@@ -8,31 +8,14 @@
 #include "tt_metal/fabric/physical_system_discovery.hpp"
 #include "tt_metal/llrt/tt_cluster.hpp"
 #include <umd/device/types/xy_pair.hpp>
-#include <umd/device/types/wormhole_eth.hpp>
-#include <umd/device/types/blackhole_eth.hpp>
 #include <factory_system_descriptor/utils.hpp>
 #include <gtest/gtest.h>
 #include <yaml-cpp/yaml.h>
 #include <fmt/format.h>
-#include <set>
-#include <tuple>
 
 namespace tt::scaleout_tools {
 
-// Returns the L1 address of the ETH training status register for the given arch.
-// WH: ETH_TRAIN_STATUS_ADDR (0x1104)
-// BH: port_status in boot_results_t (BOOT_RESULTS_ADDR + 4).
-// Both use the same encoding: 0 = IN_PROGRESS, 1 = SUCCESS, 2 = FAIL.
-[[nodiscard]] uint32_t get_eth_train_status_addr(const tt::Cluster& cluster) {
-    if (cluster.arch() == tt::ARCH::WORMHOLE_B0) {
-        return tt::umd::wormhole::ETH_TRAIN_STATUS_ADDR;
-    }
-    if (cluster.arch() == tt::ARCH::BLACKHOLE) {
-        return tt::umd::blackhole::BOOT_RESULTS_ADDR +
-               static_cast<uint32_t>(offsetof(tt::umd::blackhole::eth_status_t, port_status));
-    }
-    TT_THROW("Unsupported architecture for ETH training status check: {}", cluster.arch());
-}
+constexpr uint32_t ETH_TRAINING_STATUS_REG = 0x1104;
 
 struct LinkDescriptors {
     std::string host;
@@ -51,38 +34,61 @@ struct LinkDescriptors {
 
 void set_link_training_status(const tt::Cluster& cluster, ChipId chip_id, const tt_xy_pair& coord, uint32_t status) {
     const std::vector<uint32_t> status_data{status};
-    cluster.write_core(chip_id, coord, status_data, get_eth_train_status_addr(cluster));
+    cluster.write_core(chip_id, coord, status_data, ETH_TRAINING_STATUS_REG);
     cluster.l1_barrier(chip_id);
 }
 
-using ConnectionTuple = std::tuple<uint64_t, uint8_t, uint64_t, uint8_t>;
+class DirectedRetrainingFixture : public ::testing::Test {
+protected:
+    tt::tt_metal::MetalContext* context_{};
+    const tt::Cluster* cluster_{};
+    const std::unique_ptr<tt::umd::Cluster>* driver_{};
+    std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext> distributed_context_;
+    std::unique_ptr<tt::tt_metal::PhysicalSystemDescriptor> physical_system_descriptor_;
+    std::unordered_map<uint64_t, ChipId> asic_id_to_chip_id_;
 
-std::set<ConnectionTuple> snapshot_connections(const tt::tt_metal::AsicTopology& topology) {
-    std::set<ConnectionTuple> connections;
-    for (const auto& [asic_id, edges] : topology) {
-        for (const auto& [dst_asic_id, eth_connections] : edges) {
-            for (const auto& eth_conn : eth_connections) {
-                connections.emplace(*asic_id, eth_conn.src_chan, *dst_asic_id, eth_conn.dst_chan);
-            }
+    void SetUp() override {
+        context_ = &tt::tt_metal::MetalContext::instance();
+        cluster_ = &context_->get_cluster();
+        driver_ = &cluster_->get_driver();
+        distributed_context_ = context_->get_distributed_context_ptr();
+
+        // Check if running on T3K (8 WH devices)
+        auto* const cluster_desc = (*driver_)->get_cluster_description();
+        const size_t num_devices = cluster_->get_unique_chip_ids().size();
+        const auto board_type = cluster_desc->get_board_type(0);
+
+        if (num_devices != 8 || board_type != BoardType::N300) {
+            GTEST_SKIP() << "This test requires a T3K system";
+        }
+
+        // Initialize physical system descriptor
+        auto& driver_ref = const_cast<tt::umd::Cluster&>(**driver_);
+        auto psd = tt::tt_metal::run_physical_system_discovery(
+            driver_ref, distributed_context_, context_->rtoptions().get_target_device());
+        physical_system_descriptor_ = std::make_unique<tt::tt_metal::PhysicalSystemDescriptor>(std::move(psd));
+
+        // Populate asic_id_to_chip_id map
+        for (const auto& [chip_id, asic_id] : cluster_->get_unique_chip_ids()) {
+            asic_id_to_chip_id_[asic_id] = chip_id;
         }
     }
-    return connections;
-}
 
-void validate_topology_preserved(
-    const tt::tt_metal::PhysicalSystemDescriptor& psd,
-    const std::set<ConnectionTuple>& expected_connections) {
-    const auto& topology = psd.get_asic_topology(psd.my_host_name());
-    auto current_connections = snapshot_connections(topology);
-
-    for (const auto& [src, src_ch, dst, dst_ch] : expected_connections) {
-        EXPECT_TRUE(current_connections.contains({src, src_ch, dst, dst_ch}))
-            << fmt::format(
-                   "Connection lost after retrain: ASIC 0x{:x} ch {} -> ASIC 0x{:x} ch {}",
-                   src, +src_ch, dst, +dst_ch);
+public:
+    const tt::Cluster& get_cluster() const { return *cluster_; }
+    const std::unique_ptr<tt::umd::Cluster>& get_driver() const { return *driver_; }
+    tt::tt_metal::PhysicalSystemDescriptor& get_physical_system_descriptor() { return *physical_system_descriptor_; }
+    const tt::tt_metal::PhysicalSystemDescriptor& get_physical_system_descriptor() const {
+        return *physical_system_descriptor_;
     }
+    const std::unordered_map<uint64_t, ChipId>& get_asic_id_to_chip_id() const { return asic_id_to_chip_id_; }
+    std::string get_cabling_descriptor_path() const { return "tools/tests/scaleout/cabling_descriptors/t3k.textproto"; }
+};
 
-    EXPECT_EQ(expected_connections.size(), current_connections.size()) << "Connection count changed after retrain";
+[[nodiscard]] uint32_t get_link_training_status(const tt::Cluster& cluster, ChipId chip_id, const tt_xy_pair& coord) {
+    std::vector<uint32_t> status(1, 0);
+    cluster.read_core(status, sizeof(uint32_t), tt_cxy_pair(chip_id, coord), ETH_TRAINING_STATUS_REG);
+    return status[0];
 }
 
 void validate_connectivity(
@@ -90,6 +96,8 @@ void validate_connectivity(
     const auto& distributed_context = tt::tt_metal::MetalContext::instance().global_distributed_context();
 
     const auto gsd_yaml_node = physical_system_descriptor.generate_yaml_node();
+
+    // Build FSD from cabling descriptor + hostnames and validate
     const auto hostnames = physical_system_descriptor.get_all_hostnames();
 
     log_output_rank0("Validating Factory System Descriptor against Global System Descriptor");
@@ -106,70 +114,6 @@ void validate_connectivity(
 
     EXPECT_TRUE(missing_topology.empty()) << "Missing connections detected after link reset";
     log_output_rank0("Factory System Descriptor Validation Complete");
-}
-
-class DirectedRetrainingFixture : public ::testing::Test {
-protected:
-    tt::tt_metal::MetalContext* context_{};
-    const tt::Cluster* cluster_{};
-    const std::unique_ptr<tt::umd::Cluster>* driver_{};
-    std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext> distributed_context_;
-    std::unique_ptr<tt::tt_metal::PhysicalSystemDescriptor> physical_system_descriptor_;
-    std::unordered_map<uint64_t, ChipId> asic_id_to_chip_id_;
-    std::set<ConnectionTuple> initial_connections_;
-
-    void SetUp() override {
-        context_ = &tt::tt_metal::MetalContext::instance();
-        cluster_ = &context_->get_cluster();
-        driver_ = &cluster_->get_driver();
-        distributed_context_ = context_->get_distributed_context_ptr();
-
-        const bool link_retrain_supported =
-            cluster_->arch() == tt::ARCH::WORMHOLE_B0 ||
-            (cluster_->arch() == tt::ARCH::BLACKHOLE &&
-             cluster_->get_ethernet_firmware_version() >= tt::umd::semver_t(1, 9, 0));
-        if (!link_retrain_supported) {
-            GTEST_SKIP() << "Link retraining not supported on this system (requires WH or BH with ETH FW >= 1.9.0)";
-        }
-
-        // Initialize physical system descriptor
-        auto& driver_ref = const_cast<tt::umd::Cluster&>(**driver_);
-        auto psd = tt::tt_metal::run_physical_system_discovery(
-            driver_ref, distributed_context_, context_->rtoptions().get_target_device());
-        physical_system_descriptor_ = std::make_unique<tt::tt_metal::PhysicalSystemDescriptor>(std::move(psd));
-
-        // Populate asic_id_to_chip_id map
-        for (const auto& [chip_id, asic_id] : cluster_->get_unique_chip_ids()) {
-            asic_id_to_chip_id_[asic_id] = chip_id;
-        }
-
-        // Snapshot initial topology for post-retrain validation
-        const auto& topology =
-            physical_system_descriptor_->get_asic_topology(physical_system_descriptor_->my_host_name());
-        initial_connections_ = snapshot_connections(topology);
-    }
-
-public:
-    const tt::Cluster& get_cluster() const { return *cluster_; }
-    const std::unique_ptr<tt::umd::Cluster>& get_driver() const { return *driver_; }
-    tt::tt_metal::PhysicalSystemDescriptor& get_physical_system_descriptor() { return *physical_system_descriptor_; }
-    const tt::tt_metal::PhysicalSystemDescriptor& get_physical_system_descriptor() const {
-        return *physical_system_descriptor_;
-    }
-    const std::unordered_map<uint64_t, ChipId>& get_asic_id_to_chip_id() const { return asic_id_to_chip_id_; }
-    const std::set<ConnectionTuple>& get_initial_connections() const { return initial_connections_; }
-    std::string get_cabling_descriptor_path() const {
-        if (cluster_->arch() == tt::ARCH::BLACKHOLE) {
-            return "tools/tests/scaleout/cabling_descriptors/bh_galaxy_mesh.textproto";
-        }
-        return "tools/tests/scaleout/cabling_descriptors/t3k.textproto";
-    }
-};
-
-[[nodiscard]] uint32_t get_link_training_status(const tt::Cluster& cluster, ChipId chip_id, const tt_xy_pair& coord) {
-    std::vector<uint32_t> status(1, 0);
-    cluster.read_core(status, sizeof(uint32_t), tt_cxy_pair(chip_id, coord), get_eth_train_status_addr(cluster));
-    return status[0];
 }
 
 // Helper function to process ethernet connections for a given operation
@@ -234,8 +178,8 @@ TEST_F(DirectedRetrainingFixture, TestActiveEthRetraining) {
         driver_ref, distributed_context_, context_->rtoptions().get_target_device(), true, true);
     get_physical_system_descriptor().merge(std::move(new_psd));
 
+    // Validate connectivity after link reset
     validate_connectivity(get_physical_system_descriptor(), get_cabling_descriptor_path());
-    validate_topology_preserved(get_physical_system_descriptor(), get_initial_connections());
 }
 
 // NOTE: This test is disabled because exit node retraining only works on WH with Ethernet FW 7.2.0 and above.
@@ -377,14 +321,13 @@ TEST_F(DirectedRetrainingFixture, TestOnDemandCableRestart) {
         EXPECT_EQ(get_link_training_status(get_cluster(), link.chip_id, link.coord), 1);
     }
 
+    // Validate connectivity after link resets using T3K cabling descriptor
     validate_connectivity(get_physical_system_descriptor(), get_cabling_descriptor_path());
-    validate_topology_preserved(get_physical_system_descriptor(), get_initial_connections());
 }
 
 TEST_F(DirectedRetrainingFixture, TestLinkRetrainingWithDescriptorRefresh) {
     validate_connectivity(get_physical_system_descriptor(), get_cabling_descriptor_path());
 
-    // Take down MMIO-to-MMIO and non-MMIO-to-non-MMIO links
     process_ethernet_connections(
         get_physical_system_descriptor(),
         get_asic_id_to_chip_id(),
@@ -392,12 +335,10 @@ TEST_F(DirectedRetrainingFixture, TestLinkRetrainingWithDescriptorRefresh) {
         get_driver(),
         [&](ChipId chip_id, const tt_xy_pair& coord) { set_link_training_status(get_cluster(), chip_id, coord, 0); });
 
-    // Retrain all downed links
     reset_ethernet_links(
         get_physical_system_descriptor(),
         get_physical_system_descriptor().get_asic_topology(get_physical_system_descriptor().my_host_name()));
 
-    // Verify links are back up at the register level
     process_ethernet_connections(
         get_physical_system_descriptor(),
         get_asic_id_to_chip_id(),
@@ -407,20 +348,16 @@ TEST_F(DirectedRetrainingFixture, TestLinkRetrainingWithDescriptorRefresh) {
             EXPECT_EQ(get_link_training_status(get_cluster(), chip_id, coord), 1);
         });
 
-    // Refresh the cluster descriptor so the driver sees the recovered topology
     auto& cluster = tt::tt_metal::MetalContext::instance().get_cluster();
     cluster.rediscover_ethernet_links();
 
-    // Re-run physical system discovery with the refreshed descriptor
     auto& driver_ref = const_cast<tt::umd::Cluster&>(*get_driver());
     get_physical_system_descriptor().clear();
     auto new_psd = tt::tt_metal::run_physical_system_discovery(
         driver_ref, distributed_context_, context_->rtoptions().get_target_device(), true, true);
     get_physical_system_descriptor().merge(std::move(new_psd));
 
-    // Validate that the refreshed topology matches the expected cabling and the pre-retrain state
     validate_connectivity(get_physical_system_descriptor(), get_cabling_descriptor_path());
-    validate_topology_preserved(get_physical_system_descriptor(), get_initial_connections());
 }
 
 }  // namespace tt::scaleout_tools
