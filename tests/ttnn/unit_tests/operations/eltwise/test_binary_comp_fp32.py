@@ -79,17 +79,16 @@ def test_binary_comp_fp32_broadcast_rhs_singleton(ttnn_op, device):
     (ttnn.eq, ttnn.ne, ttnn.gt, ttnn.lt, ttnn.ge, ttnn.le),
 )
 def test_binary_comp_fp32_special_floats(ttnn_op, device):
-    """Zeros, finite crosses, and infinity vs finite (no inf–inf or mixed ±0 pairs).
+    """Zeros, finite crosses, infinities vs finite, and NaN columns (IEEE unordered / NaN != NaN).
 
-    Avoid ``inf`` vs ``inf`` / ``-inf`` vs ``-inf`` and ``+0`` vs ``-0`` columns: ordered
-    compares and ``ne`` can differ from PyTorch on SFPU for those edge cases.
+    Avoid ``+inf`` vs ``+inf`` / ``-inf`` vs ``-inf``: those need extra handling in SFPU tie-fixup.
     """
     vals_a = torch.tensor(
-        [0.0, -0.0, 1.0, -1.0, float("inf"), float("-inf")],
+        [0.0, -0.0, 0.0, 1.0, -1.0, float("inf"), float("inf"), -3.0, 123.5, float("nan"), float("-inf")],
         dtype=torch.float32,
     )
     vals_b = torch.tensor(
-        [0.0, -0.0, -1.0, 1.0, 3.0, -3.0],
+        [0.0, -0.0, -0.0, -1.0, 1.0, float("-inf"), 3.0, float("-inf"), float("nan"), float("nan"), float("nan")],
         dtype=torch.float32,
     )
     a = vals_a.unsqueeze(0).expand(32, -1)

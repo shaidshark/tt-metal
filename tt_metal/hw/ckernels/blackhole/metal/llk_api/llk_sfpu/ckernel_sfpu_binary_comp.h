@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <type_traits>
+
 #include "ckernel_addrmod.h"
 #include "sfpi.h"
 
@@ -106,6 +108,19 @@ inline void calculate_binary_comp_int32(const uint dst_index_in0, const uint dst
     }
 }
 
+// IEEE-754 float32 NaN: exponent all 1s and nonzero mantissa => |bits| > 0x7F800000.
+sfpi_inline auto is_nan(sfpi::vInt abs_bits) { return abs_bits > 0x7F800000; }
+// IEEE-754 float32 infinity: exponent all 1s, mantissa zero => |bits| == 0x7F800000.
+sfpi_inline auto is_inf(sfpi::vInt abs_bits) { return abs_bits == 0x7F800000; }
+
+template <SfpuType Op>
+inline constexpr bool is_fp32_ordered_compare_v =
+    Op == SfpuType::lt || Op == SfpuType::gt || Op == SfpuType::le || Op == SfpuType::ge;
+
+template <SfpuType Op>
+inline constexpr bool is_fp32_compare_v = Op == SfpuType::lt || Op == SfpuType::gt || Op == SfpuType::le ||
+                                          Op == SfpuType::ge || Op == SfpuType::eq || Op == SfpuType::ne;
+
 template <SfpuType RELATIONAL_OP>
 sfpi_inline sfpi::vFloat binary_comp_fp32_equal_mask(sfpi::vFloat in0, sfpi::vFloat in1) {
     static_assert(RELATIONAL_OP == SfpuType::eq || RELATIONAL_OP == SfpuType::ne, "Only eq/ne supported");
@@ -124,23 +139,50 @@ sfpi_inline sfpi::vFloat binary_comp_fp32_equal_mask(sfpi::vFloat in0, sfpi::vFl
     sfpi::vInt in0_abs = in0_bits & 0x7FFFFFFF;
     sfpi::vInt in1_abs = in1_bits & 0x7FFFFFFF;
 
-    v_if((in0 == in1) || (in0_abs == 0 && in1_abs == 0) || ((in0_bits == in1_bits) && (in0_abs == 0x7F800000))) {
-        mask = TRUE;
-    }
+    // Note: In Blackhole, (-0.0 != 0.0); (in0_abs == 0 && in1_abs == 0) fixes ±0.
+    v_if((in0 == in1) || (in0_abs == 0 && in1_abs == 0) || ((in0_bits == in1_bits) && is_inf(in0_abs))) { mask = TRUE; }
+    v_endif;
+    v_if(is_nan(in0_abs) || is_nan(in1_abs)) { mask = FALSE; }
     v_endif;
     return mask;
 }
 
+template <SfpuType RELATIONAL_OP, std::enable_if_t<is_fp32_ordered_compare_v<RELATIONAL_OP>, int> = 0>
+sfpi_inline sfpi::vFloat binary_comp_fp32_ordered_mask(sfpi::vFloat in0, sfpi::vFloat in1) {
+    sfpi::vInt in0_bits = sfpi::reinterpret<sfpi::vInt>(in0);
+    sfpi::vInt in1_bits = sfpi::reinterpret<sfpi::vInt>(in1);
+    sfpi::vInt in0_abs = in0_bits & 0x7FFFFFFF;
+    sfpi::vInt in1_abs = in1_bits & 0x7FFFFFFF;
+    sfpi::vFloat result = 0.0f;
+
+    if constexpr (RELATIONAL_OP == SfpuType::lt) {
+        v_if(in0 < in1) { result = 1.0f; }
+        v_endif;
+    } else if constexpr (RELATIONAL_OP == SfpuType::gt) {
+        v_if(in0 > in1) { result = 1.0f; }
+        v_endif;
+    } else if constexpr (RELATIONAL_OP == SfpuType::le) {
+        v_if(in0 <= in1) { result = 1.0f; }
+        v_endif;
+    } else {
+        v_if(in0 >= in1) { result = 1.0f; }
+        v_endif;
+    }
+
+    v_if(is_nan(in0_abs) || is_nan(in1_abs)) { result = 0.0f; }
+    v_endif;
+    return result;
+}
+
 // Float32 binary comparisons.
-// - lt/gt/le/ge use SFPU IEEE-754 ordered scalar compares (in0 R in1): no (in0 - in1), so no catastrophic
-//   cancellation when operands are close.
-// - eq/ne use binary_comp_fp32_equal_mask; ne is vConst1 - mask.
-template <bool APPROXIMATION_MODE, int ITERATIONS, SfpuType RELATIONAL_OP>
+// - lt/gt/le/ge: binary_comp_fp32_ordered_mask.
+// - eq/ne: binary_comp_fp32_equal_mask.
+template <
+    bool APPROXIMATION_MODE,
+    int ITERATIONS,
+    SfpuType RELATIONAL_OP,
+    std::enable_if_t<is_fp32_compare_v<RELATIONAL_OP>, int> = 0>
 inline void calculate_binary_comp_fp32(const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
-    static_assert(
-        RELATIONAL_OP == SfpuType::eq || RELATIONAL_OP == SfpuType::ne || RELATIONAL_OP == SfpuType::lt ||
-            RELATIONAL_OP == SfpuType::gt || RELATIONAL_OP == SfpuType::ge || RELATIONAL_OP == SfpuType::le,
-        "Supported operation types: eq, ne, lt, gt, ge, le");
     constexpr uint dst_tile_size_sfpi = 32;
 
 #pragma GCC unroll 8
@@ -155,17 +197,13 @@ inline void calculate_binary_comp_fp32(const uint dst_index_in0, const uint dst_
         } else if constexpr (RELATIONAL_OP == SfpuType::ne) {
             result = binary_comp_fp32_equal_mask<SfpuType::ne>(in0, in1);
         } else if constexpr (RELATIONAL_OP == SfpuType::lt) {
-            v_if(in0 < in1) { result = 1.0f; }
-            v_endif;
+            result = binary_comp_fp32_ordered_mask<SfpuType::lt>(in0, in1);
         } else if constexpr (RELATIONAL_OP == SfpuType::gt) {
-            v_if(in0 > in1) { result = 1.0f; }
-            v_endif;
+            result = binary_comp_fp32_ordered_mask<SfpuType::gt>(in0, in1);
         } else if constexpr (RELATIONAL_OP == SfpuType::le) {
-            v_if(in0 <= in1) { result = 1.0f; }
-            v_endif;
+            result = binary_comp_fp32_ordered_mask<SfpuType::le>(in0, in1);
         } else if constexpr (RELATIONAL_OP == SfpuType::ge) {
-            v_if(in0 >= in1) { result = 1.0f; }
-            v_endif;
+            result = binary_comp_fp32_ordered_mask<SfpuType::ge>(in0, in1);
         }
 
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
