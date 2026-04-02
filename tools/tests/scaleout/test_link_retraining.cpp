@@ -14,6 +14,8 @@
 #include <gtest/gtest.h>
 #include <yaml-cpp/yaml.h>
 #include <fmt/format.h>
+#include <set>
+#include <tuple>
 
 namespace tt::scaleout_tools {
 
@@ -53,6 +55,59 @@ void set_link_training_status(const tt::Cluster& cluster, ChipId chip_id, const 
     cluster.l1_barrier(chip_id);
 }
 
+using ConnectionTuple = std::tuple<uint64_t, uint8_t, uint64_t, uint8_t>;
+
+std::set<ConnectionTuple> snapshot_connections(const tt::tt_metal::AsicTopology& topology) {
+    std::set<ConnectionTuple> connections;
+    for (const auto& [asic_id, edges] : topology) {
+        for (const auto& [dst_asic_id, eth_connections] : edges) {
+            for (const auto& eth_conn : eth_connections) {
+                connections.emplace(*asic_id, eth_conn.src_chan, *dst_asic_id, eth_conn.dst_chan);
+            }
+        }
+    }
+    return connections;
+}
+
+void validate_topology_preserved(
+    const tt::tt_metal::PhysicalSystemDescriptor& psd,
+    const std::set<ConnectionTuple>& expected_connections) {
+    const auto& topology = psd.get_asic_topology(psd.my_host_name());
+    auto current_connections = snapshot_connections(topology);
+
+    for (const auto& [src, src_ch, dst, dst_ch] : expected_connections) {
+        EXPECT_TRUE(current_connections.contains({src, src_ch, dst, dst_ch}))
+            << fmt::format(
+                   "Connection lost after retrain: ASIC 0x{:x} ch {} -> ASIC 0x{:x} ch {}",
+                   src, +src_ch, dst, +dst_ch);
+    }
+
+    EXPECT_EQ(expected_connections.size(), current_connections.size()) << "Connection count changed after retrain";
+}
+
+void validate_connectivity(
+    PhysicalSystemDescriptor& physical_system_descriptor, const std::string& cabling_descriptor_path) {
+    const auto& distributed_context = tt::tt_metal::MetalContext::instance().global_distributed_context();
+
+    const auto gsd_yaml_node = physical_system_descriptor.generate_yaml_node();
+    const auto hostnames = physical_system_descriptor.get_all_hostnames();
+
+    log_output_rank0("Validating Factory System Descriptor against Global System Descriptor");
+    const auto missing_physical_connections = validate_cabling_descriptor_against_gsd(
+        cabling_descriptor_path,
+        hostnames,
+        gsd_yaml_node,
+        true /* strict_validation */,
+        true /* fail_on_warning */,
+        *distributed_context.rank() == 0 /* log_output */);
+
+    const auto missing_topology =
+        generate_asic_topology_from_connections(missing_physical_connections, physical_system_descriptor);
+
+    EXPECT_TRUE(missing_topology.empty()) << "Missing connections detected after link reset";
+    log_output_rank0("Factory System Descriptor Validation Complete");
+}
+
 class DirectedRetrainingFixture : public ::testing::Test {
 protected:
     tt::tt_metal::MetalContext* context_{};
@@ -61,6 +116,7 @@ protected:
     std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext> distributed_context_;
     std::unique_ptr<tt::tt_metal::PhysicalSystemDescriptor> physical_system_descriptor_;
     std::unordered_map<uint64_t, ChipId> asic_id_to_chip_id_;
+    std::set<ConnectionTuple> initial_connections_;
 
     void SetUp() override {
         context_ = &tt::tt_metal::MetalContext::instance();
@@ -86,6 +142,11 @@ protected:
         for (const auto& [chip_id, asic_id] : cluster_->get_unique_chip_ids()) {
             asic_id_to_chip_id_[asic_id] = chip_id;
         }
+
+        // Snapshot initial topology for post-retrain validation
+        const auto& topology =
+            physical_system_descriptor_->get_asic_topology(physical_system_descriptor_->my_host_name());
+        initial_connections_ = snapshot_connections(topology);
     }
 
 public:
@@ -96,38 +157,19 @@ public:
         return *physical_system_descriptor_;
     }
     const std::unordered_map<uint64_t, ChipId>& get_asic_id_to_chip_id() const { return asic_id_to_chip_id_; }
-    std::string get_cabling_descriptor_path() const { return "tools/tests/scaleout/cabling_descriptors/t3k.textproto"; }
+    const std::set<ConnectionTuple>& get_initial_connections() const { return initial_connections_; }
+    std::string get_cabling_descriptor_path() const {
+        if (cluster_->arch() == tt::ARCH::BLACKHOLE) {
+            return "tools/tests/scaleout/cabling_descriptors/bh_galaxy_mesh.textproto";
+        }
+        return "tools/tests/scaleout/cabling_descriptors/t3k.textproto";
+    }
 };
 
 [[nodiscard]] uint32_t get_link_training_status(const tt::Cluster& cluster, ChipId chip_id, const tt_xy_pair& coord) {
     std::vector<uint32_t> status(1, 0);
     cluster.read_core(status, sizeof(uint32_t), tt_cxy_pair(chip_id, coord), get_eth_train_status_addr(cluster));
     return status[0];
-}
-
-void validate_connectivity(
-    PhysicalSystemDescriptor& physical_system_descriptor, const std::string& cabling_descriptor_path) {
-    const auto& distributed_context = tt::tt_metal::MetalContext::instance().global_distributed_context();
-
-    const auto gsd_yaml_node = physical_system_descriptor.generate_yaml_node();
-
-    // Build FSD from cabling descriptor + hostnames and validate
-    const auto hostnames = physical_system_descriptor.get_all_hostnames();
-
-    log_output_rank0("Validating Factory System Descriptor against Global System Descriptor");
-    const auto missing_physical_connections = validate_cabling_descriptor_against_gsd(
-        cabling_descriptor_path,
-        hostnames,
-        gsd_yaml_node,
-        true /* strict_validation */,
-        true /* fail_on_warning */,
-        *distributed_context.rank() == 0 /* log_output */);
-
-    const auto missing_topology =
-        generate_asic_topology_from_connections(missing_physical_connections, physical_system_descriptor);
-
-    EXPECT_TRUE(missing_topology.empty()) << "Missing connections detected after link reset";
-    log_output_rank0("Factory System Descriptor Validation Complete");
 }
 
 // Helper function to process ethernet connections for a given operation
@@ -193,6 +235,7 @@ TEST_F(DirectedRetrainingFixture, TestActiveEthRetraining) {
     get_physical_system_descriptor().merge(std::move(new_psd));
 
     validate_connectivity(get_physical_system_descriptor(), get_cabling_descriptor_path());
+    validate_topology_preserved(get_physical_system_descriptor(), get_initial_connections());
 }
 
 // NOTE: This test is disabled because exit node retraining only works on WH with Ethernet FW 7.2.0 and above.
@@ -335,6 +378,7 @@ TEST_F(DirectedRetrainingFixture, TestOnDemandCableRestart) {
     }
 
     validate_connectivity(get_physical_system_descriptor(), get_cabling_descriptor_path());
+    validate_topology_preserved(get_physical_system_descriptor(), get_initial_connections());
 }
 
 TEST_F(DirectedRetrainingFixture, TestLinkRetrainingWithDescriptorRefresh) {
@@ -374,8 +418,9 @@ TEST_F(DirectedRetrainingFixture, TestLinkRetrainingWithDescriptorRefresh) {
         driver_ref, distributed_context_, context_->rtoptions().get_target_device(), true, true);
     get_physical_system_descriptor().merge(std::move(new_psd));
 
-    // Validate that the refreshed topology matches the expected cabling
+    // Validate that the refreshed topology matches the expected cabling and the pre-retrain state
     validate_connectivity(get_physical_system_descriptor(), get_cabling_descriptor_path());
+    validate_topology_preserved(get_physical_system_descriptor(), get_initial_connections());
 }
 
 }  // namespace tt::scaleout_tools
