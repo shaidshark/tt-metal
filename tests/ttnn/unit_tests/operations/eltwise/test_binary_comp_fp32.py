@@ -10,6 +10,20 @@ import ttnn
 
 pytestmark = pytest.mark.use_module_device
 
+# Scalars for Cartesian product in special_floats test: zeros, ±finite, ±inf, NaN.
+_SPECIAL_FP32_GRID = torch.tensor(
+    (
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+    ),
+    dtype=torch.float32,
+)
+
 
 def _bool_mask(tt: torch.Tensor) -> torch.Tensor:
     """Normalize device output (float/bool/int) to a boolean mask for comparison with torch.*."""
@@ -79,20 +93,10 @@ def test_binary_comp_fp32_broadcast_rhs_singleton(ttnn_op, device):
     (ttnn.eq, ttnn.ne, ttnn.gt, ttnn.lt, ttnn.ge, ttnn.le),
 )
 def test_binary_comp_fp32_special_floats(ttnn_op, device):
-    """Zeros, finite crosses, infinities vs finite, and NaN columns (IEEE unordered / NaN != NaN).
-
-    Avoid ``+inf`` vs ``+inf`` / ``-inf`` vs ``-inf``: those need extra handling in SFPU tie-fixup.
-    """
-    vals_a = torch.tensor(
-        [0.0, -0.0, 0.0, 1.0, -1.0, float("inf"), float("inf"), -3.0, 123.5, float("nan"), float("-inf")],
-        dtype=torch.float32,
-    )
-    vals_b = torch.tensor(
-        [0.0, -0.0, -0.0, -1.0, 1.0, float("-inf"), 3.0, float("-inf"), float("nan"), float("nan"), float("nan")],
-        dtype=torch.float32,
-    )
-    a = vals_a.unsqueeze(0).expand(32, -1)
-    b = vals_b.unsqueeze(0).expand(32, -1)
+    """All pairs from `_SPECIAL_FP32_GRID` (Cartesian product): zeros, finites, ±inf ties, NaN/unordered."""
+    pairs = torch.cartesian_prod(_SPECIAL_FP32_GRID, _SPECIAL_FP32_GRID)
+    a = pairs[:, 0].unsqueeze(0).expand(32, -1)
+    b = pairs[:, 1].unsqueeze(0).expand(32, -1)
     _assert_matches_torch(ttnn_op, a, b, device)
 
 
