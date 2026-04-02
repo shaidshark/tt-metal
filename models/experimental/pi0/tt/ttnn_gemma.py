@@ -318,7 +318,7 @@ class GemmaAttentionTTNN:
             k_rope,
             v,
             attn_mask=attention_mask,
-            is_causal=False,  # Mask handles causality
+            is_causal=False,
             scale=self.scale,
         )
 
@@ -380,6 +380,14 @@ class GemmaMLPTTNN:
         self.config = config
         self.device = device
 
+        # LoFi compute kernel for MLP throughput (2x faster math)
+        self.compute_kernel_lofi = ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.LoFi,
+            math_approx_mode=True,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=True,
+        )
+
         # Convert weights to TTNN if they're PyTorch tensors
         def to_ttnn(w):
             if isinstance(w, torch.Tensor):
@@ -396,7 +404,7 @@ class GemmaMLPTTNN:
         self.down_proj = to_ttnn(weights["mlp.down_proj.weight"])
 
         # Chunk size must be tile-aligned (multiple of 32)
-        # 256 = 32 × 8, optimal for auto-sharding
+        # 256 = 32 × 8, fits in L1 with mlp_dim=16384
         self.chunk_size = 256
 
     def forward(self, x) -> ttnn.Tensor:
@@ -458,23 +466,28 @@ class GemmaMLPTTNN:
                 x_chunk = ttnn.to_memory_config(x_chunk, ttnn.DRAM_MEMORY_CONFIG)
                 x_chunk = ttnn.pad(x_chunk, padding=((0, 0), (0, 0), (0, pad_amount), (0, 0)), value=0.0)
 
-            # Gate and up projections
-            gate = ttnn.linear(x_chunk, self.gate_proj, dtype=ttnn.bfloat8_b, memory_config=ttnn.L1_MEMORY_CONFIG)
-            up = ttnn.linear(x_chunk, self.up_proj, dtype=ttnn.bfloat8_b, memory_config=ttnn.L1_MEMORY_CONFIG)
+            # Gate projection with FUSED GELU + LoFi compute
+            gate_activated = ttnn.linear(
+                x_chunk, self.gate_proj, dtype=ttnn.bfloat8_b,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+                activation="gelu",
+                compute_kernel_config=self.compute_kernel_lofi,
+            )
+            up = ttnn.linear(x_chunk, self.up_proj, dtype=ttnn.bfloat8_b,
+                             memory_config=ttnn.L1_MEMORY_CONFIG,
+                             compute_kernel_config=self.compute_kernel_lofi)
             ttnn.deallocate(x_chunk)
-
-            # GELU activation
-            gate_activated = ttnn.gelu(gate)
-            ttnn.deallocate(gate)
 
             # Element-wise multiply
             hidden_out = ttnn.multiply(gate_activated, up)
             ttnn.deallocate(gate_activated)
             ttnn.deallocate(up)
 
-            # Down projection - keep in L1 interleaved (simpler, avoids conversion overhead)
+            # Down projection with LoFi compute
             output_chunk = ttnn.linear(
-                hidden_out, self.down_proj, dtype=ttnn.bfloat8_b, memory_config=ttnn.L1_MEMORY_CONFIG
+                hidden_out, self.down_proj, dtype=ttnn.bfloat8_b,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+                compute_kernel_config=self.compute_kernel_lofi,
             )
             ttnn.deallocate(hidden_out)
 
