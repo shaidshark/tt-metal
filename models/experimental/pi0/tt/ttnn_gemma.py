@@ -329,7 +329,7 @@ class GemmaAttentionTTNN:
             memory_config=ttnn.L1_MEMORY_CONFIG,
         )
 
-        # Output projection - use bfloat16 for residual add compatibility
+        # Output projection
         output = ttnn.linear(
             attn_concat,
             self.o_proj,
@@ -396,9 +396,7 @@ class GemmaMLPTTNN:
         self.down_proj = to_ttnn(weights["mlp.down_proj.weight"])
 
         # Chunk size must be tile-aligned (multiple of 32)
-        # 256 = 32 × 8, optimal for 64-core auto-sharding (4 tokens/core)
-        # 256 tokens × 16384 mlp_dim × 1 byte = ~4MB total
-        # With auto-sharding across 64 cores = ~64KB per core (fits L1)
+        # 256 = 32 × 8, optimal for auto-sharding
         self.chunk_size = 256
 
     def forward(self, x) -> ttnn.Tensor:
@@ -460,17 +458,16 @@ class GemmaMLPTTNN:
                 x_chunk = ttnn.to_memory_config(x_chunk, ttnn.DRAM_MEMORY_CONFIG)
                 x_chunk = ttnn.pad(x_chunk, padding=((0, 0), (0, 0), (0, pad_amount), (0, 0)), value=0.0)
 
-            # Gate and up projections - use bfloat8_b for 2x memory savings
-            # Use L1 interleaved (WIDTH_SHARDED incompatible with MLP dimensions)
+            # Gate and up projections
             gate = ttnn.linear(x_chunk, self.gate_proj, dtype=ttnn.bfloat8_b, memory_config=ttnn.L1_MEMORY_CONFIG)
             up = ttnn.linear(x_chunk, self.up_proj, dtype=ttnn.bfloat8_b, memory_config=ttnn.L1_MEMORY_CONFIG)
             ttnn.deallocate(x_chunk)
 
-            # GELU activation - inherits sharding and dtype
+            # GELU activation
             gate_activated = ttnn.gelu(gate)
             ttnn.deallocate(gate)
 
-            # Element-wise multiply - inherits sharding from inputs
+            # Element-wise multiply
             hidden_out = ttnn.multiply(gate_activated, up)
             ttnn.deallocate(gate_activated)
             ttnn.deallocate(up)

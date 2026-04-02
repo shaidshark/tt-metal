@@ -168,6 +168,18 @@ class PI0ModelTTNN:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
+        # OPTIMIZATION: Pre-slice individual timestep embeddings to avoid slice ops in loop
+        self.cached_time_embs_list = []
+        for i in range(num_steps):
+            time_emb_i = ttnn.from_torch(
+                all_time_embs[i:i+1],
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            )
+            self.cached_time_embs_list.append(time_emb_i)
+
         # Pre-compute dt values (Python floats, used for Euler step scaling)
         self._dt_values = [-(1.0 / num_steps)] * num_steps
 
@@ -276,8 +288,8 @@ class PI0ModelTTNN:
         for i in range(num_steps):
             dt = self._dt_values[i]
 
-            # OPTIMIZATION: Slice pre-computed sinusoidal timestep embedding (1 slice vs ~15 ops)
-            time_emb = ttnn.slice(self.cached_time_embs, [i, 0], [i + 1, expert_width])
+            # OPTIMIZATION: Use pre-sliced timestep embedding (no slice op in loop)
+            time_emb = self.cached_time_embs_list[i]
 
             # Embed suffix (x_t_ttnn already on device - no transfer!)
             # Pass cached state embedding and pre-computed time embedding
