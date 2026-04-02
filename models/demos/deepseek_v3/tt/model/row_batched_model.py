@@ -351,8 +351,10 @@ class RowBatchedModel(SharedStateAddOn, AbstractModule):
     ) -> ttnn.Tensor | tuple[ttnn.Tensor, ttnn.Tensor]:
         """Forward pass for prefill mode."""
 
+        logger.info(f"forward_prefill: x shape: {x.shape}")
         x = Embedding2D.forward_prefill(x, cfg["embedding"])
 
+        logger.info(f"forward_prefill: x shape after embedding: {x.shape}")
         for (block_cfg, BlockClass), page_table in zip(
             itertools.chain(
                 zip(cfg["mlp_decoder_block"], itertools.repeat(DecoderBlock2D)),
@@ -361,23 +363,30 @@ class RowBatchedModel(SharedStateAddOn, AbstractModule):
             page_tables,
             strict=True,
         ):
+            logger.info(f"forward_prefill: before block x shape: {x.shape}")
             x = BlockClass.forward_prefill(x, user_id, block_cfg, rope_tensors, page_table)
+            logger.info(f"forward_prefill: after block x shape: {x.shape}")
 
         # Capture pre-norm hidden states for MTP; MTP applies its own hnorm.
         hidden_for_mtp = x if return_hidden else None
 
+        logger.info(f"forward_prefill: before norm x shape: {x.shape}")
         x = DistributedRMSNorm.forward_prefill(x, cfg["norm"])  # no resharding needed for prefill
+        logger.info(f"forward_prefill: after norm x shape: {x.shape}")
 
         ccl = cfg["lm_head"]["ccl"]
 
         x = ttnn.experimental.all_gather_async(x, **ccl.populate_all_gather_runtime_args(cfg["lm_head"]["all_gather"]))
+        logger.info(f"forward_prefill: after all_gather x shape: {x.shape}")
         if return_hidden:
             lm_head_in = ttnn.clone(x)
             ttnn.deallocate(x)
             logits = LMHead1D.forward_prefill(lm_head_in, cfg["lm_head"])
             return logits, hidden_for_mtp
 
+        logger.info(f"forward_prefill: before lm_head x shape: {x.shape}")
         logits = LMHead1D.forward_prefill(x, cfg["lm_head"])
+        logger.info(f"forward_prefill: after lm_head logits shape: {logits.shape}")
         return logits
 
     @classmethod

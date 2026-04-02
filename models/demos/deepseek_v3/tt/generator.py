@@ -207,6 +207,8 @@ class DeepseekGenerator(WarmupForwardMixin):
         # Tokenizer is optional; caller can pass a tokenizer or handle failure.
         self.tokenizer = tokenizer
 
+        self.hf_config.num_hidden_layers = 5
+        logger.info(f"num_hidden_layers: {self.hf_config.num_hidden_layers}")
         # Runtime helpers
         self.ccl = CCL(mesh_device)
         mesh_shape = list(mesh_device.shape)
@@ -282,29 +284,14 @@ class DeepseekGenerator(WarmupForwardMixin):
         sample_on_device: bool,
         enable_trace: bool = False,
         enable_mtp: bool = False,
+        warmup_mode: bool = True,
     ) -> None:
         if enable_mtp and sample_on_device:
             raise SystemExit("MTP with sampling on device is not supported. Disable MTP or sample on host.")
 
-        current_sampling_params = getattr(self, "sampling_params", None)
-        params_same = (
-            sampling_params is not None
-            and current_sampling_params is not None
-            and self._are_sampling_params_same(sampling_params, current_sampling_params)
-        )
-        if not params_same:
-            self.sampling_generator = None
-            self.sampling_params = None
-
-        if not sample_on_device:
-            self.sampling_generator = None
-
-        if getattr(self, "sampling_generator", None) is not None:
-            return
-
         self.sample_on_device = sample_on_device
         # sampling params of all users are assumed to be the same default values if not provided.
-        self.sampling_params = (
+        new_sampling_params = (
             self._to_local_sampling_params(sampling_params)
             if sampling_params is not None
             else SamplingParams(
@@ -313,28 +300,75 @@ class DeepseekGenerator(WarmupForwardMixin):
                 top_k=[DEFAULT_SAMPLING_TOP_K] * self.batch_size,
             )
         )
-        if self._get_sampling_value(self.sampling_params.top_k, 0) == 0 and sample_on_device:
+        if self._get_sampling_value(new_sampling_params.top_k, 0) == 0 and sample_on_device:
             raise SystemExit(
                 "top-k=0 is not supported when sampling on device. Sampling on host instead. See https://github.com/tenstorrent/tt-metal/issues/40236"
             )
-        if sample_on_device:
-            enable_internal_trace_sampling = enable_trace and self.sample_on_device
-            self.sampling_args = make_deepseek_sampling_args(self.mesh_device, self.hf_config.vocab_size)
-            self.sampling_generator = SamplingGenerator(
-                args=self.sampling_args,
-                mesh_device=self.mesh_device,
-                tt_ccl=self.ccl,
-                enable_internal_trace=enable_internal_trace_sampling,
+
+        if not sample_on_device:
+            # Host sampling path does not use the device-side sampling generator.
+            # Keep an already-initialized generator alive so runtime host/device
+            # transitions do not re-allocate buffers while decode trace is active.
+            if getattr(self, "sampling_generator", None) is not None:
+                self.sampling_generator.enable_internal_trace = False
+            self.sampling_params = new_sampling_params
+        else:
+            current_sampling_params = getattr(self, "sampling_params", None)
+            params_same = current_sampling_params is not None and self._are_sampling_params_same(
+                new_sampling_params, current_sampling_params
             )
 
-            self._reset_sampling_state(self.sampling_params, self.batch_size, self.batch_size_per_row)
+            enable_internal_trace_sampling = enable_trace and sample_on_device
+            if warmup_mode:
+                logger.info("Warmup mode: disabling internal trace for sampling generator")
+                enable_internal_trace_sampling = False
+            if getattr(self, "sampling_generator", None) is None:
+                self.sampling_args = make_deepseek_sampling_args(self.mesh_device, self.hf_config.vocab_size)
+                logger.info(
+                    f"Creating new sampling generator with enable_internal_trace={enable_internal_trace_sampling}"
+                )
+                self.sampling_generator = SamplingGenerator(
+                    args=self.sampling_args,
+                    mesh_device=self.mesh_device,
+                    tt_ccl=self.ccl,
+                    enable_internal_trace=enable_internal_trace_sampling,
+                )
+                self._reset_sampling_state(new_sampling_params, self.batch_size, self.batch_size_per_row)
+            else:
+                # Reuse existing generator/tensors to avoid allocations while traces are active.
+                logger.info(
+                    f"Reusing existing sampling generator with enable_internal_trace={enable_internal_trace_sampling}"
+                )
+                self.sampling_generator.enable_internal_trace = enable_internal_trace_sampling
+                if not params_same:
+                    logger.info(f"sampling params are different")
+                    if warmup_mode:
+                        logger.info(f"Warmup mode: resetting sampling state")
+                        self._reset_sampling_state(new_sampling_params, self.batch_size, self.batch_size_per_row)
+                    else:
+                        logger.info(f"Trace-capture sweep mode: resetting sampling state")
+                        # Trace-capture sweep mode: avoid prompt-mask rebuild allocations.
+                        logger.info(f"Formatting sampling params")
+                        formatted = format_sampling_params(new_sampling_params, max_batch_size=self.batch_size)
+                        logger.info(f"Resetting sampling state")
+                        self.sampling_generator.reset_sampling_params(formatted)
+                        seed = getattr(formatted, "seed", None)
+                        user_ids = list(range(self.batch_size))
+                        logger.info(f"Resetting seed")
+                        self.sampling_generator.seed_manager.reset_seed(seed, user_ids)
+                        # Keep prompt state intact; clear output state in-place.
+                        logger.info(f"Resetting output state")
+                        self.sampling_generator.reset_output_state()
+                else:
+                    logger.info(f"sampling params are the same")
+            self.sampling_params = new_sampling_params
 
         logger.info(f"Sampling mode: {'device' if sample_on_device else 'host'}")
         logger.info(
             f"Sampling parameters for first user (other users may have different values): "
-            + f"temperature={self._get_sampling_value(self.sampling_params.temperature, 0)}, "
-            + f"top_p={self._get_sampling_value(self.sampling_params.top_p, 0)}, "
-            + f"top_k={self._get_sampling_value(self.sampling_params.top_k, 0)}"
+            + f"temperature={self._get_sampling_value(new_sampling_params.temperature, 0)}, "
+            + f"top_p={self._get_sampling_value(new_sampling_params.top_p, 0)}, "
+            + f"top_k={self._get_sampling_value(new_sampling_params.top_k, 0)}"
         )
 
     def _to_local_sampling_params(self, params_obj) -> SamplingParams:
@@ -749,11 +783,19 @@ class DeepseekGenerator(WarmupForwardMixin):
         self.sampling_generator.reset_output_state(torch.zeros((batch_size_per_row, 1), dtype=torch.int64))
 
     def _sample_tokens_device(
-        self, logits: ttnn.Tensor, enable_trace: bool = False, user_slots: list[int] | None = None
+        self,
+        logits: ttnn.Tensor,
+        enable_trace: bool = False,
+        user_slots: list[int] | None = None,
+        warmup_mode: bool = True,
     ) -> ttnn.Tensor:
         self.sampling_generator.seed_manager.get_new_values(user_slots)
         self.sampling_generator.enable_internal_trace = enable_trace
-        tt_out = self.sampling_generator.sample(logits, enable_trace=enable_trace)
+        tt_out = self.sampling_generator.sample(
+            logits,
+            enable_trace=enable_trace,
+            warmup_mode=warmup_mode,
+        )
 
         if isinstance(tt_out, tuple):
             tt_tokens, tt_log_probs = tt_out
@@ -2195,6 +2237,7 @@ class DeepseekGenerator(WarmupForwardMixin):
         seq_len = tokens.shape[-1]
 
         # Prepare TT inputs for prefill - reshape to [1, 1, actual_seq_len]
+        logger.info(f"before from_torch tokens shape: {tokens.shape} user_id: {user_id}")
         tt_tokens = ttnn.from_torch(
             tokens,
             device=self.mesh_device,
@@ -2203,6 +2246,7 @@ class DeepseekGenerator(WarmupForwardMixin):
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )
+        logger.info(f"after from_torch tt_tokens shape: {tt_tokens.shape} user_id: {user_id}")
 
         rot_mats = self.rope_setup.get_rot_mats_table(seq_len)
         rope_tensors = {
@@ -2228,6 +2272,7 @@ class DeepseekGenerator(WarmupForwardMixin):
                 return_hidden=True,
             )
         else:
+            logger.info(f"before forward_prefill user_id: {user_id}")
             logits_tt = RowBatchedModel.forward_prefill(
                 x=tt_tokens,
                 user_id=user_id,
@@ -2241,15 +2286,17 @@ class DeepseekGenerator(WarmupForwardMixin):
             raise ValueError("sample_on_device=True and return_last_hidden=True is not supported.")
 
         if sample_on_device:
+            logger.info(f"sample_on_device: Returning logits_tt from {logits_tt.shape}")
             logits = logits_tt
         else:
+            logger.info(f"sample_on_device: Converting logits_tt to torch from {logits_tt.shape}")
             logits = ttnn.to_torch(
                 logits_tt,
                 mesh_composer=ttnn.ConcatMesh2dToTensor(
                     self.mesh_device, dims=(-2, -1), mesh_shape=self.mesh_device.shape
                 ),
             )
-
+            logger.info(f"sample_on_device: Converted logits to torch from {logits.shape}")
         if self.enable_mtp:
             # Prime MTP cache for this user using prompt tokens.
             mtp_page_table = self._get_mtp_page_table()
@@ -2627,18 +2674,20 @@ class DeepseekGenerator(WarmupForwardMixin):
         positions: torch.Tensor,
         batch_size_per_row: int,
         page_tables: torch.Tensor | None = None,
+        warmup_mode: bool = True,
     ) -> None:
         """Allocate persistent inputs, capture trace for one decode iteration, and store trace state."""
         assert self._trace_id is None, "Trace already captured"
 
         # 1) Warm-up compile run (no trace) to keep compilation out of capture
-        logger.info("Running warm-up decode step (no trace)...")
-        if self.signpost:
-            signpost(header="decode_warmup")
-        _ = self._decode_step(init_tokens, positions, page_tables=page_tables, sample_on_device=False)
-        ttnn.synchronize_device(self.mesh_device)
-        if self.signpost:
-            signpost(header="decode_warmup")
+        if warmup_mode:
+            logger.info("Running warm-up decode step (no trace)...")
+            if self.signpost:
+                signpost(header="decode_warmup")
+            _ = self._decode_step(init_tokens, positions, page_tables=page_tables, sample_on_device=False)
+            ttnn.synchronize_device(self.mesh_device)
+            if self.signpost:
+                signpost(header="decode_warmup")
 
         # 2) Allocate persistent device inputs
         self._trace_tokens = self._tt_from_tokens_step(init_tokens)
@@ -2693,6 +2742,7 @@ class DeepseekGenerator(WarmupForwardMixin):
         page_table: torch.Tensor | None = None,
         kv_cache: None = None,
         sample_on_device: bool = False,
+        warmup_mode: bool = True,
     ) -> ttnn.Tensor | torch.Tensor:
         # vLLM does not pass enable_trace param while initializing the model.
         # vLLM sets it in decode/prefill calls only, so we need to set it here too.
@@ -2703,7 +2753,13 @@ class DeepseekGenerator(WarmupForwardMixin):
         else:
             # Capture trace and return trace output
             if self._trace_id is None:
-                self._capture_decode_trace(tokens, start_pos, batch_size_per_row, page_table)
+                self._capture_decode_trace(
+                    tokens,
+                    start_pos,
+                    batch_size_per_row,
+                    page_table,
+                    warmup_mode=warmup_mode,
+                )
                 # First call: return the captured run's output
                 assert self._trace_output is not None
 

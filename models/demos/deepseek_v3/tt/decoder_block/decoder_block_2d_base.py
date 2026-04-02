@@ -5,6 +5,7 @@ from abc import abstractmethod
 from pathlib import Path
 
 import torch
+from loguru import logger
 from transformers.configuration_utils import PretrainedConfig
 
 import ttnn
@@ -93,28 +94,32 @@ class DecoderBlock2DBase(DecoderBlockBase):
         rope_tensors: dict,
         page_table: ttnn.Tensor,
     ) -> ttnn.Tensor:
+        logger.info(f"forward_prefill: x shape: {x.shape}")
         # MLA norm
         mla_norm_out = DistributedRMSNorm.forward_prefill(x, cfg["mla_norm"])
 
+        logger.info(f"forward_prefill: mla_norm_out shape: {mla_norm_out.shape}")
         # MLA
         mla_out = MLA2D.forward_prefill(mla_norm_out, user_id, cfg["mla"], rope_tensors, page_table)
+        logger.info(f"forward_prefill: mla_out shape: {mla_out.shape}")
         ttnn.deallocate(mla_norm_out)
 
         # MLA Residual
         x += mla_out
         ttnn.deallocate(mla_out)
-
+        logger.info(f"forward_prefill: x shape after mla: {x.shape}")
         # MLP norm
         mlp_norm_out = DistributedRMSNorm.forward_prefill(x, cfg["mlp_norm"])
-
+        logger.info(f"forward_prefill: mlp_norm_out shape: {mlp_norm_out.shape}")
         # MLP
         mlp_out = cls.forward_mlp_prefill(mlp_norm_out, cfg["mlp"])
+        logger.info(f"forward_prefill: mlp_out shape: {mlp_out.shape}")
         ttnn.deallocate(mlp_norm_out)
 
         # MLP Residual
         x += mlp_out
         ttnn.deallocate(mlp_out)
-
+        logger.info(f"forward_prefill: x shape after mlp: {x.shape}")
         return x
 
     @classmethod
