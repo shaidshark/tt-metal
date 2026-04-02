@@ -106,11 +106,43 @@ inline void calculate_binary_comp_int32(const uint dst_index_in0, const uint dst
     }
 }
 
-// Float32 binary comparison
-// TODO: Add support for ne, gt, lt, ge, le operations
+template <SfpuType RELATIONAL_OP>
+sfpi_inline sfpi::vFloat binary_comp_fp32_equal_mask(sfpi::vFloat in0, sfpi::vFloat in1) {
+    static_assert(RELATIONAL_OP == SfpuType::eq || RELATIONAL_OP == SfpuType::ne, "Only eq/ne supported");
+    sfpi::vFloat TRUE;
+    sfpi::vFloat FALSE;
+    if constexpr (RELATIONAL_OP == SfpuType::eq) {
+        TRUE = 1.0f;
+        FALSE = 0.0f;
+    } else {
+        TRUE = 0.0f;
+        FALSE = 1.0f;
+    }
+    sfpi::vFloat mask = FALSE;
+    sfpi::vInt in0_bits = sfpi::reinterpret<sfpi::vInt>(in0);
+    sfpi::vInt in1_bits = sfpi::reinterpret<sfpi::vInt>(in1);
+    sfpi::vInt in0_abs = in0_bits & 0x7FFFFFFF;
+    sfpi::vInt in1_abs = in1_bits & 0x7FFFFFFF;
+
+    // Standard float comparison (handles normal values and NaN correctly)
+    // Note: raw (in0 == in1) may not treat ±0.0 as equal; we OR with both magnitudes zero.
+    v_if((in0 == in1) || (in0_abs == 0 && in1_abs == 0) || ((in0_bits == in1_bits) && (in0_abs == 0x7F800000))) {
+        mask = TRUE;
+    }
+    v_endif;
+    return mask;
+}
+
+// Float32 binary comparisons.
+// - lt/gt/le/ge use SFPU IEEE-754 ordered scalar compares (in0 R in1): no (in0 - in1), so no catastrophic
+//   cancellation when operands are close.
+// - eq/ne use binary_comp_fp32_equal_mask; ne uses inverted TRUE/FALSE in the template (not vConst1 - mask).
 template <bool APPROXIMATION_MODE, int ITERATIONS, SfpuType RELATIONAL_OP>
 inline void calculate_binary_comp_fp32(const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
-    static_assert(RELATIONAL_OP == SfpuType::eq, "Supported operation types: eq ");
+    static_assert(
+        RELATIONAL_OP == SfpuType::eq || RELATIONAL_OP == SfpuType::ne || RELATIONAL_OP == SfpuType::lt ||
+            RELATIONAL_OP == SfpuType::gt || RELATIONAL_OP == SfpuType::ge || RELATIONAL_OP == SfpuType::le,
+        "Supported operation types: eq, ne, lt, gt, ge, le");
     constexpr uint dst_tile_size_sfpi = 32;
 
 #pragma GCC unroll 8
@@ -121,13 +153,20 @@ inline void calculate_binary_comp_fp32(const uint dst_index_in0, const uint dst_
         sfpi::vFloat result = 0.0f;
 
         if constexpr (RELATIONAL_OP == SfpuType::eq) {
-            sfpi::vInt in0_bits = sfpi::reinterpret<sfpi::vInt>(in0);
-            sfpi::vInt in1_bits = sfpi::reinterpret<sfpi::vInt>(in1);
-
-            // Standard float comparison (handles normal values and NaN correctly)
-            v_if(in0 == in1) { result = 1.0f; }
-            // Special handling for infinity
-            v_elseif((in0_bits == in1_bits) && ((in0_bits & 0x7FFFFFFF) == 0x7F800000)) { result = 1.0f; }
+            result = binary_comp_fp32_equal_mask<SfpuType::eq>(in0, in1);
+        } else if constexpr (RELATIONAL_OP == SfpuType::ne) {
+            result = binary_comp_fp32_equal_mask<SfpuType::ne>(in0, in1);
+        } else if constexpr (RELATIONAL_OP == SfpuType::lt) {
+            v_if(in0 < in1) { result = 1.0f; }
+            v_endif;
+        } else if constexpr (RELATIONAL_OP == SfpuType::gt) {
+            v_if(in0 > in1) { result = 1.0f; }
+            v_endif;
+        } else if constexpr (RELATIONAL_OP == SfpuType::le) {
+            v_if(in0 <= in1) { result = 1.0f; }
+            v_endif;
+        } else if constexpr (RELATIONAL_OP == SfpuType::ge) {
+            v_if(in0 >= in1) { result = 1.0f; }
             v_endif;
         }
 
