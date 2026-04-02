@@ -56,6 +56,8 @@
 #include "ttnn/operations/experimental/minimal_matmul/minimal_matmul_nanobind.hpp"
 #include "ttnn/operations/experimental/isin/isin_nanobind.hpp"
 #include "ttnn/operations/experimental/minimal_matmul/minimal_matmul_split_nanobind.hpp"
+#include "ttnn/operations/experimental/deltanet/deltanet_nanobind.hpp"
+#include "ttnn/operations/experimental/sparse_moe/sparse_moe_nanobind.hpp"
 
 namespace ttnn::operations::experimental {
 
@@ -131,6 +133,10 @@ void py_module(nb::module_& mod) {
     minimal_matmul::detail::bind_minimal_matmul_split(mod);
 
     isin::detail::bind_isin_operation(mod);
+
+    deltanet::detail::bind_deltanet_recurrence(mod);
+
+    sparse_moe::detail::bind_sparse_moe_expert(mod);
 }
 
 }  // namespace ttnn::operations::experimental
