@@ -205,29 +205,8 @@ class GemmaAttentionTTNN:
         self.cos_meta = cos_meta
         self.sin_meta = sin_meta
 
-        # Compute kernel config for attention (HiFi4 for precision-critical ops)
-        self.compute_kernel_config = ttnn.WormholeComputeKernelConfig(
-            math_fidelity=ttnn.MathFidelity.HiFi4,
-            math_approx_mode=False,
-            fp32_dest_acc_en=True,
-            packer_l1_acc=True,
-        )
-
-        # HiFi2 config for projections (faster, less precision needed)
-        self.compute_kernel_config_hifi2 = ttnn.WormholeComputeKernelConfig(
-            math_fidelity=ttnn.MathFidelity.HiFi2,
-            math_approx_mode=False,
-            fp32_dest_acc_en=False,
-            packer_l1_acc=True,
-        )
-
-        # LoFi config for maximum throughput
-        self.compute_kernel_config_lofi = ttnn.WormholeComputeKernelConfig(
-            math_fidelity=ttnn.MathFidelity.LoFi,
-            math_approx_mode=True,
-            fp32_dest_acc_en=False,
-            packer_l1_acc=True,
-        )
+        # Note: compute_kernel_config removed for Blackhole compatibility
+        # (Pi0.5 optimization: let TTNN auto-select optimal kernel config)
 
     def forward(
         self,
@@ -274,7 +253,6 @@ class GemmaAttentionTTNN:
             self.wqkv,
             dtype=ttnn.bfloat8_b,
             memory_config=ttnn.L1_MEMORY_CONFIG,
-            compute_kernel_config=self.compute_kernel_config_hifi2,
         )
 
         # OPTIMIZATION 2: Native TTNN head splitting (no PyTorch transfers!)
@@ -343,7 +321,6 @@ class GemmaAttentionTTNN:
             self.o_proj,
             dtype=ttnn.bfloat8_b,
             memory_config=ttnn.L1_MEMORY_CONFIG,
-            compute_kernel_config=self.compute_kernel_config,
         )
 
         # Reshape back to 3D: [batch, 1, seq, hidden] -> [batch, seq, hidden]
@@ -388,14 +365,6 @@ class GemmaMLPTTNN:
         self.config = config
         self.device = device
 
-        # LoFi compute kernel for MLP throughput (2x faster math)
-        self.compute_kernel_lofi = ttnn.WormholeComputeKernelConfig(
-            math_fidelity=ttnn.MathFidelity.LoFi,
-            math_approx_mode=True,
-            fp32_dest_acc_en=False,
-            packer_l1_acc=True,
-        )
-
         # Convert weights to TTNN if they're PyTorch tensors
         def to_ttnn(w):
             if isinstance(w, torch.Tensor):
@@ -407,12 +376,25 @@ class GemmaMLPTTNN:
                 )
             return w
 
-        self.gate_proj = to_ttnn(weights["mlp.gate_proj.weight"])
-        self.up_proj = to_ttnn(weights["mlp.up_proj.weight"])
+        # Fuse gate+up weights for single matmul on small sequences
+        gate_w = weights["mlp.gate_proj.weight"]
+        up_w = weights["mlp.up_proj.weight"]
+        if isinstance(gate_w, torch.Tensor) and isinstance(up_w, torch.Tensor):
+            fused = torch.cat([gate_w, up_w], dim=0)  # [2*mlp_dim, hidden]
+            self.fused_gate_up = ttnn.from_torch(
+                fused.T.contiguous(),
+                dtype=ttnn.bfloat8_b,
+                layout=ttnn.TILE_LAYOUT,
+                device=device,
+            )
+        else:
+            self.fused_gate_up = None
+        self.gate_proj = to_ttnn(gate_w)
+        self.up_proj = to_ttnn(up_w)
         self.down_proj = to_ttnn(weights["mlp.down_proj.weight"])
+        self.mlp_dim = config.mlp_dim
 
         # Chunk size must be tile-aligned (multiple of 32)
-        # 256 = 32 × 8, fits in L1 with mlp_dim=16384
         self.chunk_size = 256
 
     def forward(self, x) -> ttnn.Tensor:
@@ -444,7 +426,30 @@ class GemmaMLPTTNN:
         batch_size = x.shape[0]
         was_3d = len(x.shape) == 3
 
-        # Always work with 4D tensors (ttnn.slice requires 4D coordinates)
+        # Fast path: small sequences (e.g., expert with ~50 tokens) — no chunking
+        seq_dim = x.shape[1] if was_3d else x.shape[2]
+        if seq_dim <= self.chunk_size:
+            if self.fused_gate_up is not None:
+                # Fused gate+up: single matmul instead of 2
+                gate_up = ttnn.linear(x, self.fused_gate_up, dtype=ttnn.bfloat8_b, memory_config=ttnn.L1_MEMORY_CONFIG)
+                gate = ttnn.slice(gate_up, [0, 0, 0], [gate_up.shape[0], gate_up.shape[1], self.mlp_dim])
+                up = ttnn.slice(gate_up, [0, 0, self.mlp_dim], [gate_up.shape[0], gate_up.shape[1], self.mlp_dim * 2])
+                ttnn.deallocate(gate_up)
+            else:
+                gate = ttnn.linear(x, self.gate_proj, dtype=ttnn.bfloat8_b, memory_config=ttnn.L1_MEMORY_CONFIG)
+                up = ttnn.linear(x, self.up_proj, dtype=ttnn.bfloat8_b, memory_config=ttnn.L1_MEMORY_CONFIG)
+            gate_activated = ttnn.gelu(gate)
+            ttnn.deallocate(gate)
+            hidden_out = ttnn.multiply(gate_activated, up)
+            ttnn.deallocate(gate_activated)
+            ttnn.deallocate(up)
+            output = ttnn.linear(hidden_out, self.down_proj, dtype=ttnn.bfloat8_b, memory_config=ttnn.L1_MEMORY_CONFIG)
+            ttnn.deallocate(hidden_out)
+            if was_torch:
+                output = ttnn.to_torch(output)
+            return output
+
+        # Chunked path for large sequences (VLM with 544 tokens)
         if was_3d:
             x = ttnn.reshape(x, [batch_size, 1, x.shape[1], x.shape[2]])
 
@@ -479,11 +484,9 @@ class GemmaMLPTTNN:
                 x_chunk, self.gate_proj, dtype=ttnn.bfloat8_b,
                 memory_config=ttnn.L1_MEMORY_CONFIG,
                 activation="gelu",
-                compute_kernel_config=self.compute_kernel_lofi,
             )
             up = ttnn.linear(x_chunk, self.up_proj, dtype=ttnn.bfloat8_b,
-                             memory_config=ttnn.L1_MEMORY_CONFIG,
-                             compute_kernel_config=self.compute_kernel_lofi)
+                             memory_config=ttnn.L1_MEMORY_CONFIG)
             ttnn.deallocate(x_chunk)
 
             # Element-wise multiply
@@ -495,7 +498,6 @@ class GemmaMLPTTNN:
             output_chunk = ttnn.linear(
                 hidden_out, self.down_proj, dtype=ttnn.bfloat8_b,
                 memory_config=ttnn.L1_MEMORY_CONFIG,
-                compute_kernel_config=self.compute_kernel_lofi,
             )
             ttnn.deallocate(hidden_out)
 

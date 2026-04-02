@@ -324,6 +324,93 @@ class PI0ModelTTNN:
         # Convert back to PyTorch only at the very end (1 transfer instead of 10!)
         return x_t_ttnn
 
+    def _run_denoising_loop(
+        self,
+        state_ttnn: ttnn.Tensor,
+        x_t_ttnn: ttnn.Tensor,
+        prefix_kv_cache,
+    ) -> ttnn.Tensor:
+        """Run the denoising loop. Factored out for trace capture."""
+        num_steps = self.denoise_config.num_steps
+        cached_state_emb = self.suffix_embedding.embed_state(state_ttnn)
+
+        for i in range(num_steps):
+            dt = self._dt_values[i]
+            time_emb = self.cached_time_embs_list[i]
+
+            suffix_embs, suffix_pad, suffix_att, _ = self.embed_suffix(
+                state_ttnn, x_t_ttnn, None, state_emb=cached_state_emb, time_emb=time_emb
+            )
+
+            expert_output, _ = self.backbone.forward_expert(
+                suffix_embs, past_key_values=prefix_kv_cache,
+            )
+
+            if not self.config.pi05:
+                action_output = ttnn.slice(
+                    expert_output, [0, 1, 0],
+                    [expert_output.shape[0], expert_output.shape[1], expert_output.shape[2]]
+                )
+            else:
+                action_output = expert_output
+
+            velocity = self.suffix_embedding.project_output(action_output)
+            velocity_scaled = ttnn.mul(velocity, dt)
+            x_t_ttnn = ttnn.add(x_t_ttnn, velocity_scaled, memory_config=ttnn.L1_MEMORY_CONFIG)
+
+        return x_t_ttnn
+
+    def sample_actions_traced(
+        self,
+        images,
+        img_masks,
+        lang_tokens,
+        lang_masks,
+        state,
+    ) -> ttnn.Tensor:
+        """
+        Sample actions using trace for the denoising loop.
+
+        First call compiles + captures trace. Subsequent calls:
+        1. Run prefix (SigLIP + VLM) normally
+        2. Copy new KV cache to trace's pre-allocated tensors
+        3. Execute traced denoising loop
+        """
+        # Run prefix (not traced)
+        prefix_embs, prefix_pad, prefix_att = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
+        _, prefix_kv_cache = self.backbone.forward_vlm(prefix_embs, use_cache=True)
+
+        if not hasattr(self, '_trace_id'):
+            # First call: compile + capture trace
+            x_t_compile = self.x_t_ttnn
+            self._run_denoising_loop(state, x_t_compile, prefix_kv_cache)
+
+            self._trace_prefix_kv_cache = prefix_kv_cache
+            self._trace_state = state
+
+            trace_id = ttnn.begin_trace_capture(self.device, cq_id=0)
+            self._trace_output = self._run_denoising_loop(
+                self._trace_state, self.x_t_ttnn, self._trace_prefix_kv_cache
+            )
+            ttnn.end_trace_capture(self.device, trace_id, cq_id=0)
+            self._trace_id = trace_id
+        else:
+            # Copy new KV cache values to the trace's pre-allocated tensors
+            for i in range(len(prefix_kv_cache)):
+                new_k, new_v = prefix_kv_cache[i]
+                old_k, old_v = self._trace_prefix_kv_cache[i]
+                ttnn.copy(new_k, old_k)
+                ttnn.copy(new_v, old_v)
+
+        ttnn.execute_trace(self.device, self._trace_id, cq_id=0, blocking=True)
+        return self._trace_output
+
+    def release_trace(self):
+        """Release trace resources."""
+        if hasattr(self, '_trace_id'):
+            ttnn.release_trace(self.device, self._trace_id)
+            del self._trace_id
+
     @classmethod
     def from_pretrained(
         cls,
