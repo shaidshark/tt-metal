@@ -205,8 +205,17 @@ class GemmaAttentionTTNN:
         self.cos_meta = cos_meta
         self.sin_meta = sin_meta
 
-        # Note: compute_kernel_config removed for Blackhole compatibility
-        # (Pi0.5 optimization: let TTNN auto-select optimal kernel config)
+        # HiFi4 + fp32 accumulation for precise multicast matmul
+        self._hifi4_fp32 = ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
+
+        # Multicast program configs for VLM (544→576 padded, 5x faster with 99.99% PCC)
+        self._qkv_mc_config = None
+        self._oproj_mc_config = None
 
     def forward(
         self,
@@ -245,15 +254,43 @@ class GemmaAttentionTTNN:
         if len(hidden_states.shape) == 3:
             hidden_states = ttnn.reshape(hidden_states, (batch_size, 1, seq_len, -1))
 
-        # OPTIMIZATION 1: Single fused QKV linear (instead of 3 separate)
-        # Output: [batch, 1, seq, Q_dim + K_dim + V_dim]
+        # OPTIMIZATION: QKV linear with multicast config for VLM (5x speedup)
+        # Pad 544→576 (18 tiles), use (8,9) grid, HiFi4+fp32 for precision
+        if seq_len >= 512 and self._qkv_mc_config is None:
+            padded_tiles = ((seq_len + 31) // 32 + 8) // 9 * 9  # round up to multiple of 9
+            qkv_out_tiles = (self.num_heads * self.head_dim + 2 * self.num_kv_heads * self.head_dim) // 32
+            self._qkv_mc_config = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+                compute_with_storage_grid_size=(8, 9),
+                in0_block_w=4,
+                out_subblock_h=1,
+                out_subblock_w=1,
+                per_core_M=padded_tiles // 9,
+                per_core_N=qkv_out_tiles // 8,
+                transpose_mcast=False,
+                fused_activation=None,
+            )
+            self._qkv_pad_to = padded_tiles * 32
 
-        xqkv = ttnn.linear(
-            hidden_states,
-            self.wqkv,
-            dtype=ttnn.bfloat8_b,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
-        )
+        if seq_len >= 512 and self._qkv_mc_config is not None:
+            pad_amount = self._qkv_pad_to - seq_len
+            if pad_amount > 0:
+                qkv_input = ttnn.pad(hidden_states, ((0, 0), (0, 0), (0, pad_amount), (0, 0)), value=0.0)
+            else:
+                qkv_input = hidden_states
+            xqkv = ttnn.linear(
+                qkv_input, self.wqkv, dtype=ttnn.bfloat8_b,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+                program_config=self._qkv_mc_config,
+                compute_kernel_config=self._hifi4_fp32,
+            )
+            if pad_amount > 0:
+                ttnn.deallocate(qkv_input)
+                xqkv = ttnn.slice(xqkv, [0, 0, 0, 0], [batch_size, 1, seq_len, xqkv.shape[3]])
+        else:
+            xqkv = ttnn.linear(
+                hidden_states, self.wqkv, dtype=ttnn.bfloat8_b,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            )
 
         # OPTIMIZATION 2: Native TTNN head splitting (no PyTorch transfers!)
         # This splits the fused QKV into separate Q, K, V with proper head layout
@@ -315,13 +352,42 @@ class GemmaAttentionTTNN:
             memory_config=ttnn.L1_MEMORY_CONFIG,
         )
 
-        # Output projection
-        output = ttnn.linear(
-            attn_concat,
-            self.o_proj,
-            dtype=ttnn.bfloat8_b,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
-        )
+        # Output projection with multicast config for VLM (5x speedup)
+        if seq_len >= 512 and self._oproj_mc_config is None:
+            padded_tiles = ((seq_len + 31) // 32 + 8) // 9 * 9
+            o_tiles = self.hidden_size // 32
+            self._oproj_mc_config = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+                compute_with_storage_grid_size=(8, 9),
+                in0_block_w=4,
+                out_subblock_h=1,
+                out_subblock_w=1,
+                per_core_M=padded_tiles // 9,
+                per_core_N=o_tiles // 8,
+                transpose_mcast=False,
+                fused_activation=None,
+            )
+            self._oproj_pad_to = padded_tiles * 32
+
+        if seq_len >= 512 and self._oproj_mc_config is not None:
+            pad_amount = self._oproj_pad_to - seq_len
+            if pad_amount > 0:
+                oproj_input = ttnn.pad(attn_concat, ((0, 0), (0, 0), (0, pad_amount), (0, 0)), value=0.0)
+            else:
+                oproj_input = attn_concat
+            output = ttnn.linear(
+                oproj_input, self.o_proj, dtype=ttnn.bfloat8_b,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+                program_config=self._oproj_mc_config,
+                compute_kernel_config=self._hifi4_fp32,
+            )
+            if pad_amount > 0:
+                ttnn.deallocate(oproj_input)
+                output = ttnn.slice(output, [0, 0, 0, 0], [batch_size, 1, seq_len, self.hidden_size])
+        else:
+            output = ttnn.linear(
+                attn_concat, self.o_proj, dtype=ttnn.bfloat8_b,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            )
 
         # Reshape back to 3D: [batch, 1, seq, hidden] -> [batch, seq, hidden]
         output = ttnn.reshape(output, (batch_size, seq_len, self.hidden_size))
