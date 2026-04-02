@@ -221,6 +221,14 @@ class GemmaAttentionTTNN:
             packer_l1_acc=True,
         )
 
+        # LoFi config for maximum throughput
+        self.compute_kernel_config_lofi = ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.LoFi,
+            math_approx_mode=True,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=True,
+        )
+
     def forward(
         self,
         hidden_states: ttnn.Tensor,
