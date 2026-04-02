@@ -9,6 +9,7 @@
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/tensor/types.hpp"
+#include "ttnn/graph/composite_trace.hpp"
 
 namespace ttnn {
 
@@ -21,6 +22,7 @@ Tensor rand(
     float from,
     float to,
     uint32_t seed) {
+    ttnn::graph::ScopedCompositeTrace _trace("ttnn::rand");
     TT_FATAL(dtype != DataType::UINT8, "[ttnn::rand] DataType::UINT8 is not supported.");
 
     auto tensor = ttnn::prim::uniform(shape, DataType::FLOAT32, Layout::TILE, memory_config, device, from, to, seed);

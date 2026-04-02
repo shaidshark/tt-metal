@@ -461,8 +461,6 @@ class FastOperation:
 
         tracking = ttnn.graph.is_graph_capture_active()
         if tracking:
-            ttnn.graph.track_function_start(self.python_fully_qualified_name)
-
             ttnn.graph.record_python_operation(self.python_fully_qualified_name, function_args, function_kwargs)
 
             input_tensors = get_all_tensors((function_args, function_kwargs))
@@ -479,9 +477,6 @@ class FastOperation:
             if enhanced_msg:
                 raise TypeError(enhanced_msg) from e
             raise
-        finally:
-            if tracking:
-                ttnn.graph.track_function_end()
 
         if tracking:
             set_tensor_id(get_all_tensors(result), force=True)

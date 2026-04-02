@@ -13,6 +13,7 @@
 #include "ttnn/operations/eltwise/ternary/ternary.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/tensor/tensor.hpp"
+#include "ttnn/graph/composite_trace.hpp"
 
 using namespace ttnn::operations::unary;
 
@@ -114,6 +115,7 @@ Tensor bitcast(
     const DataType& output_dtype,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor) {
+    ttnn::graph::ScopedCompositeTrace _trace("ttnn::bitcast");
     if (optional_output_tensor.has_value()) {
         TT_FATAL(
             output_dtype == optional_output_tensor.value().dtype(),
@@ -175,6 +177,7 @@ Tensor xielu(
     float alpha_n,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor) {
+    ttnn::graph::ScopedCompositeTrace _trace("ttnn::xielu");
     return ttnn::detail::unary_impl(
         input, {UnaryWithParam{UnaryOpType::XIELU, {alpha_p, alpha_n}}}, memory_config, optional_output_tensor);
 }
@@ -220,6 +223,7 @@ Tensor identity(
     const Tensor& input_tensor,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor) {
+    ttnn::graph::ScopedCompositeTrace _trace("ttnn::identity");
     return ttnn::detail::unary_impl(
         input_tensor, {UnaryWithParam{UnaryOpType::IDENTITY}}, memory_config, optional_output_tensor);
 }
@@ -257,6 +261,7 @@ Tensor logit(
     std::optional<float> eps,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor) {
+    ttnn::graph::ScopedCompositeTrace _trace("ttnn::logit");
     return ttnn::detail::unary_impl(
         input_tensor,
         {UnaryWithParam{UnaryOpType::LOGIT, {eps.value_or(-1.0f)}}},
@@ -330,6 +335,7 @@ Tensor softplus(
     float threshold,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor) {
+    ttnn::graph::ScopedCompositeTrace _trace("ttnn::softplus");
     return ttnn::detail::unary_impl(
         input, {UnaryWithParam{UnaryOpType::SOFTPLUS, {beta, threshold}}}, memory_config, optional_output_tensor);
 }
@@ -397,6 +403,7 @@ Tensor sigmoid(
     SigmoidMode mode,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor) {
+    ttnn::graph::ScopedCompositeTrace _trace("ttnn::sigmoid");
     std::vector<EltwiseUnaryWithParam> op_chain;
     switch (mode) {
         case SigmoidMode::FAST_APPROXIMATE:
@@ -420,6 +427,7 @@ Tensor sigmoid_accurate(
     bool fast_and_approximate_mode,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor) {
+    ttnn::graph::ScopedCompositeTrace _trace("ttnn::sigmoid_accurate");
     auto op_chain =
         fast_and_approximate_mode
             ? std::vector<
@@ -442,6 +450,7 @@ Tensor unary_chain(
     const std::vector<EltwiseUnaryWithParam>& ops_chain,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor) {
+    ttnn::graph::ScopedCompositeTrace _trace("ttnn::unary_chain");
     return ttnn::detail::unary_impl(input_tensor, ops_chain, memory_config, optional_output_tensor);
 }
 

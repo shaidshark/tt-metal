@@ -7,6 +7,7 @@
 #include "ttnn/operation.hpp"
 #include "ttnn/operations/eltwise/complex/complex.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
+#include "ttnn/graph/composite_trace.hpp"
 
 namespace ttnn::operations::unary_ng::detail {
 
@@ -56,6 +57,7 @@ Tensor abs(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids) {
+    ttnn::graph::ScopedCompositeTrace _trace("ttnn::abs");
     using namespace operations::unary;
     UnaryOpType op_type = UnaryOpType::ABS;
     if (input_tensor.dtype() == DataType::INT32) {
@@ -66,23 +68,25 @@ Tensor abs(
 }
 
 Tensor abs(const ComplexTensor& input_tensor, const MemoryConfig& output_mem_config) {
+    ttnn::graph::ScopedCompositeTrace _trace("ttnn::abs");
     return ttnn::hypot(input_tensor[0], input_tensor[1], output_mem_config);
 }
 
 // Helper macro: most basic ops just forward a single UnaryOpType to unary_ng_impl.
-#define DEFINE_UNARY_NG_OP(op_name, OP_TYPE)                 \
-    Tensor op_name(                                          \
-        const Tensor& input_tensor,                          \
-        const std::optional<MemoryConfig>& memory_config,    \
-        const std::optional<Tensor>& optional_output_tensor, \
-        const std::optional<CoreRangeSet>& sub_core_grids) { \
-        using namespace operations::unary;                   \
-        return operations::unary_ng::detail::unary_ng_impl(  \
-            input_tensor,                                    \
-            {UnaryWithParam{UnaryOpType::OP_TYPE}},          \
-            memory_config,                                   \
-            optional_output_tensor,                          \
-            sub_core_grids);                                 \
+#define DEFINE_UNARY_NG_OP(op_name, OP_TYPE)                                       \
+    Tensor op_name(                                                                \
+        const Tensor& input_tensor,                                                \
+        const std::optional<MemoryConfig>& memory_config,                          \
+        const std::optional<Tensor>& optional_output_tensor,                       \
+        const std::optional<CoreRangeSet>& sub_core_grids) {                       \
+        ttnn::graph::ScopedCompositeTrace _trace("ttnn::" #op_name, input_tensor); \
+        using namespace operations::unary;                                         \
+        return operations::unary_ng::detail::unary_ng_impl(                        \
+            input_tensor,                                                          \
+            {UnaryWithParam{UnaryOpType::OP_TYPE}},                                \
+            memory_config,                                                         \
+            optional_output_tensor,                                                \
+            sub_core_grids);                                                       \
     }
 
 DEFINE_UNARY_NG_OP(neg, NEG)
