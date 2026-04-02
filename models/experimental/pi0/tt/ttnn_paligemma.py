@@ -210,11 +210,12 @@ class PaliGemmaBackboneTTNN:
                 if len(value.shape) == 1:
                     block_weights[new_key] = tensor_1d_to_2d_ttnn(value, self.device, dtype=ttnn.bfloat16)
                 else:
-                    # Use bfloat8_b for MLP weights (2x bandwidth savings, less precision-critical)
-                    # Keep bfloat16 for attention and norm weights (precision-critical)
+                    # Use bfloat8_b for MLP and o_proj weights (2x bandwidth savings)
+                    # Keep bfloat16 for norm weights (precision-critical)
                     is_mlp = "mlp." in new_key
+                    is_o_proj = "o_proj" in new_key
                     is_norm = "layernorm" in new_key or "norm" in new_key
-                    w_dtype = ttnn.bfloat8_b if is_mlp and not is_norm else ttnn.bfloat16
+                    w_dtype = ttnn.bfloat8_b if (is_mlp or is_o_proj) and not is_norm else ttnn.bfloat16
                     block_weights[new_key] = ttnn.from_torch(
                         value,
                         dtype=w_dtype,
@@ -291,11 +292,12 @@ class PaliGemmaBackboneTTNN:
                 if len(value.shape) == 1:
                     block_weights[new_key] = tensor_1d_to_2d_ttnn(value, self.device, dtype=ttnn.bfloat16)
                 else:
-                    # Use bfloat8_b for MLP weights (2x bandwidth savings, less precision-critical)
-                    # Keep bfloat16 for attention and norm weights (precision-critical)
+                    # Use bfloat8_b for MLP and o_proj weights (2x bandwidth savings)
+                    # Keep bfloat16 for norm weights (precision-critical)
                     is_mlp = "mlp." in new_key
+                    is_o_proj = "o_proj" in new_key
                     is_norm = "layernorm" in new_key or "norm" in new_key
-                    w_dtype = ttnn.bfloat8_b if is_mlp and not is_norm else ttnn.bfloat16
+                    w_dtype = ttnn.bfloat8_b if (is_mlp or is_o_proj) and not is_norm else ttnn.bfloat16
                     block_weights[new_key] = ttnn.from_torch(
                         value,
                         dtype=w_dtype,
