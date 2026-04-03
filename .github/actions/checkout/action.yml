@@ -36,6 +36,7 @@ runs:
   steps:
     - name: Undo bootstrap sparse/partial-clone config
       shell: bash
+      working-directory: ${{ github.workspace }}
       run: |
         # The bootstrap sparse checkout uses --filter=tree:0 (partial clone),
         # leaving git in a state where blobs outside the sparse patterns are
