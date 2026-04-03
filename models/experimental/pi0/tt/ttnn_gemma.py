@@ -528,10 +528,10 @@ class GemmaMLPTTNN:
             else:
                 gate = ttnn.linear(x, self.gate_proj, dtype=ttnn.bfloat8_b, memory_config=ttnn.L1_MEMORY_CONFIG)
                 up = ttnn.linear(x, self.up_proj, dtype=ttnn.bfloat8_b, memory_config=ttnn.L1_MEMORY_CONFIG)
-            gate_activated = ttnn.gelu(gate)
+            # Fused GELU+multiply: 1 op instead of 3 (gelu + deallocate + multiply)
+            _gelu_act = ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 0.0)  # 0.0 = exact GELU
+            hidden_out = ttnn.multiply(gate, up, input_tensor_a_activations=[_gelu_act])
             ttnn.deallocate(gate)
-            hidden_out = ttnn.multiply(gate_activated, up)
-            ttnn.deallocate(gate_activated)
             ttnn.deallocate(up)
             output = ttnn.linear(hidden_out, self.down_proj, dtype=ttnn.bfloat8_b, memory_config=ttnn.L1_MEMORY_CONFIG)
             ttnn.deallocate(hidden_out)
