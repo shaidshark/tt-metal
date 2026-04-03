@@ -188,7 +188,6 @@ template <
     uint32_t stride_w>
 void shift_retained_w_columns(uint32_t shard_l1_base, uint32_t T_shard_cur, uint32_t h_rows_gathered) {
     constexpr uint32_t overlap_w = kW > stride_w ? kW - stride_w : 0;
-    static_assert(overlap_w > 0, "shift_retained_w_columns called with no overlap");
     constexpr uint32_t shift_bytes = overlap_w * C_in_block_bytes;
     constexpr uint32_t src_off = (W_shard_max - overlap_w) * C_in_block_bytes;
     for (uint32_t t_local = 0; t_local < T_shard_cur; t_local++) {
