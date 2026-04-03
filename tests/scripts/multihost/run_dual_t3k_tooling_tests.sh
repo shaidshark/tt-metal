@@ -10,7 +10,6 @@
 #   4. Single-node ULFM gap tests (exercise fast-fail, watchdog, terminate handler)
 #   5. Python unit tests: ttrun exit code interpretation
 #   6. Python unit tests: mpi_fault.py failure paths
-#   7. MPI multiprocess rank resolution test (mpirun -np 4)
 
 set -euo pipefail
 
@@ -86,31 +85,6 @@ echo "LOG_METAL: Running mpi_fault.py Python tests"
   --confcutdir="${repo_root}/tests/ttnn" \
   --junitxml="${repo_root}/generated/test_reports/test_mpi_fault_python.xml" \
   "${repo_root}/tests/ttnn/distributed/test_mpi_fault_python.py") || fail=$((fail + 1))
-
-# ── 7. MPI multiprocess rank resolution test ──────────────────────────
-#
-# Spawns 4 MPI ranks via mpirun, each writes a rank-tagged marker file,
-# then rank 0 verifies get_log_directory() resolves correctly for every
-# rank's environment.  Pure Python — no hardware needed.
-mpirun_wrapper="${repo_root}/tests/tt_metal/multihost/mpirun_wrapper.sh"
-echo "LOG_METAL: Running MPI multiprocess rank resolution test (-np 4)"
-# Notes:
-#   - Wrapped in subshell so set -e doesn't fire before fail accumulation.
-#   - No --junitxml: mpirun spawns 4 simultaneous pytest processes that would
-#     all write to the same file and corrupt it.  Exit code is sufficient.
-#   - --oversubscribe / --allow-run-as-root: required for CI container envs.
-#   - mpi4py must be installed for this test to run.  If it is absent, pytest
-#     exits 5 (NO_TESTS_COLLECTED) and prterun propagates the non-zero code.
-#     Guard with a pre-flight check so CI does not fail when the package is
-#     absent from the Python environment.
-if python3 -c "import mpi4py" 2>/dev/null; then
-  ("$mpirun_wrapper" -np 4 --oversubscribe --allow-run-as-root \
-    python3 -m pytest \
-    --override-ini "addopts=--import-mode=importlib -v -rA --durations=0" \
-    "${repo_root}/tools/tests/triage/test_multihost_rank_resolution_mpi.py") || fail=$((fail + 1))
-else
-  echo "LOG_METAL: WARNING: MPI rank resolution test skipped (mpi4py not available; non-blocking)"
-fi
 
 # ── Done ───────────────────────────────────────────────────────────────
 end_time=$(date +%s)

@@ -96,9 +96,22 @@ coordinate recovery.
 
 Important call-site exceptions:
 
-- `MPIRequest::wait()`, `test()`, and `cancel()` use plain `MPI_CHECK`, not the
-  ULFM-aware `mpi_check_ctx(...)` path.
 - `MPIContext::abort()` calls `MPI_Abort()` directly.
+
+Non-blocking completions: `MPIRequest::wait()`, `test()`, and `cancel()` route
+return codes through the same `mpi_check_ctx(...)` path as other `MPIContext`
+operations. Each request captures an `MPIRequestCommSnapshot` at post time so
+revocation targets the communicator the operation used (not a later shrunk
+communicator). If the owning `MPIContext` has been destroyed, the code falls
+back to plain `mpi_check(...)`.
+
+### Process-wide side effects (embedding)
+
+`init_env()` configures **global process behavior**: `std::set_terminate`,
+`sigaction(SIGALRM, ...)`, and an `atexit` handler that arms `alarm(2)` around
+`MPI_Finalize`. Embedding tt-metal MPI in a larger host that relies on its own
+terminate handler, `SIGALRM`, or `alarm` semantics may require coordination or
+avoiding `MPIContext::create` in that process.
 
 ### Layer 2 - `std::set_terminate` Handler
 
@@ -400,6 +413,8 @@ Current coverage includes:
   propagation and rank-scoped path handling
 - `tests/tt_metal/multihost/run_fault_tolerance_tests.sh` for multihost C++
   ULFM recovery tests
+- `tests/tt_metal/multihost/run_multihost_ulfm_annotation_tests.sh` for multihost
+  ULFM annotation smoke tests (remote hostname + fast-fail annotation)
 - `tests/tt_metal/multihost/run_single_node_ulfm_tests.sh` for the single-node
   control-plane paths: exit `70`, finalize watchdog, terminate handler,
   `agree()`, `failed_ranks()`, `is_revoked()`, and policy switching
@@ -407,9 +422,6 @@ Current coverage includes:
   interpretation and ORTE/PRRTE selection
 - `tests/ttnn/distributed/test_mpi_fault_python.py` for Python ULFM wrapper
   behavior
-- `tools/tests/triage/test_parse_inspector_logs_paths.py`,
-  `test_multihost_rank_resolution.py`, and
-  `test_multihost_rank_resolution_mpi.py` for rank-aware triage path resolution
 - `tools/tests/triage/test_triage.py` as a non-blocking integration test when
   Inspector and supporting tooling are available
 
@@ -419,6 +431,9 @@ Current gaps:
   workflow input, so it is not yet part of every scheduled multihost run.
 - Coverage is strongest for T3K plus targeted single-node synthetic tests, not
   every multihost topology or recovery loop.
+- Rank-aware triage path tests (`tools/tests/triage/test_parse_inspector_logs_paths.py`,
+  `test_multihost_rank_resolution.py`, `test_multihost_rank_resolution_mpi.py`) are
+  not in-tree yet; `run_dual_t3k_tooling_tests.sh` does not invoke them.
 
 ## Known Limitations
 

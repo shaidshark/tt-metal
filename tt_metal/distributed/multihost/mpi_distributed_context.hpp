@@ -16,7 +16,6 @@
 namespace tt::tt_metal::distributed::multihost {
 
 class MPIContext;
-class MPIRequest;
 
 class MPIDistributedException : public DistributedException {
 public:
@@ -81,27 +80,19 @@ private:
     std::string failed_ranks_;
 };
 
-// ---------------------------------------------------------------------
-//                           Non‑blocking request
-// ---------------------------------------------------------------------
-class MPIRequest : public Request {
-public:
-    explicit MPIRequest(MPI_Request req) : req_(req) {}
-
-    Status wait() override;
-    std::optional<Status> test() override;
-    void cancel() override;
-    bool active() const override;
-
-private:
-    mutable MPI_Request req_{};
-    bool done_{};
+// Communicator snapshot at isend/irecv post time — used when completing the
+// request so mpi_check_ctx revokes the same MPI_Comm the operation used (the
+// live MPIContext may already point at a shrunk communicator).
+struct MPIRequestCommSnapshot {
+    MPI_Comm comm{MPI_COMM_NULL};
+    int rank{0};
+    std::vector<std::string> rank_hostnames;
 };
 
 // ---------------------------------------------------------------------
 //                       Main distributed context
 // ---------------------------------------------------------------------
-class MPIContext : public DistributedContext {
+class MPIContext : public DistributedContext, public std::enable_shared_from_this<MPIContext> {
 public:
     // factory (initialises MPI environment once per process)
     static void create(int argc, char** argv);
@@ -198,6 +189,8 @@ public:
     static void set_current_world(const ContextPtr& ctx);
 
 private:
+    friend class MPIRequest;
+
     struct CommunicatorState {
         MPI_Comm comm{MPI_COMM_NULL};
         MPI_Group group{MPI_GROUP_NULL};
@@ -264,6 +257,26 @@ private:
 
     // caching our own world communicator which is duplicator of MPI_COMM_WORLD
     inline static ContextPtr current_world_;
+};
+
+// ---------------------------------------------------------------------
+//                           Non‑blocking request
+// ---------------------------------------------------------------------
+class MPIRequest : public Request {
+public:
+    MPIRequest(MPI_Request req, std::weak_ptr<const MPIContext> owner, MPIRequestCommSnapshot comm_snapshot) noexcept :
+        req_(req), owner_(std::move(owner)), comm_snapshot_(std::move(comm_snapshot)) {}
+
+    Status wait() override;
+    std::optional<Status> test() override;
+    void cancel() override;
+    bool active() const override;
+
+private:
+    mutable MPI_Request req_{};
+    bool done_{};
+    std::weak_ptr<const MPIContext> owner_;
+    MPIRequestCommSnapshot comm_snapshot_;
 };
 
 }  // namespace tt::tt_metal::distributed::multihost

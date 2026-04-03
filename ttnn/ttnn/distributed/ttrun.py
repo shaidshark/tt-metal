@@ -4,13 +4,21 @@
 
 """tt-run - MPI process launcher for TT-Metal and TTNN distributed applications."""
 
+from __future__ import annotations
+
+import atexit
+import enum
+import functools
 import os
 import re
 import shlex
+import signal
+import socket
 import shutil
 import subprocess
 import sys
 from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Union
 
@@ -794,6 +802,9 @@ def apply_rank_scoped_paths(env: dict[str, str], rank: int, explicit_keys: set[s
     Keys listed in explicit_keys are left unchanged so user-specified YAML overrides
     preserve exact path semantics.
     """
+    if not ENABLE_RANK_SCOPED_ENV_VARS:
+        return
+
     explicit_keys = explicit_keys or set()
     hostname = socket.gethostname()
     rank_dirname = f"{hostname}_rank_{rank}"
@@ -962,7 +973,7 @@ def get_launcher_environment() -> dict[str, str]:
     return launcher_env
 
 
-def build_rank_environment_args(binding: RankBinding, config: TTRunConfig) -> List[str]:
+def build_rank_environment_args(binding: RankBinding, config: TTRunConfig, launcher_env: dict[str, str]) -> list[str]:
     """Build environment variable arguments for mpirun.
 
     Args:

@@ -620,6 +620,20 @@ std::shared_ptr<MPIContext::CommunicatorState> MPIContext::snapshot_state() cons
         &failed_ranks_cache_mutex_,                      \
         &revoked_)
 
+// ULFM-aware completion for MPIRequest: (snap) is the comm/rank/hostnames frozen at
+// isend/irecv; (owner_ptr) is shared_ptr<const MPIContext> (policy + failure cache).
+#define MPI_CHECK_REQUEST(owner_ptr, snap, call)                      \
+    mpi_check_ctx(                                                    \
+        (call),                                                       \
+        #call,                                                        \
+        (snap).comm,                                                  \
+        (snap).rank,                                                  \
+        (owner_ptr)->failure_policy_.load(std::memory_order_acquire), \
+        &(snap).rank_hostnames,                                       \
+        &(owner_ptr)->cached_failed_ranks_,                           \
+        &(owner_ptr)->failed_ranks_cache_mutex_,                      \
+        &(owner_ptr)->revoked_)
+
 MPIDistributedException::MPIDistributedException(Rank rank, int error_code, std::string msg) :
     rank_(rank), error_code_(error_code), message_(std::move(msg)) {
     // retrieve human-readable MPI error string
@@ -660,7 +674,11 @@ const std::string& MPIRankFailureException::failed_ranks() const noexcept { retu
 
 Status MPIRequest::wait() {
     MPI_Status status{};
-    MPI_CHECK(MPI_Wait(&req_, &status));
+    if (auto own = owner_.lock()) {
+        MPI_CHECK_REQUEST(own, comm_snapshot_, MPI_Wait(&req_, &status));
+    } else {
+        MPI_CHECK(MPI_Wait(&req_, &status));
+    }
     done_ = true;
 
     int count = 0;
@@ -671,7 +689,11 @@ Status MPIRequest::wait() {
 std::optional<Status> MPIRequest::test() {
     MPI_Status status{};
     int flag = 0;
-    MPI_CHECK(MPI_Test(&req_, &flag, &status));
+    if (auto own = owner_.lock()) {
+        MPI_CHECK_REQUEST(own, comm_snapshot_, MPI_Test(&req_, &flag, &status));
+    } else {
+        MPI_CHECK(MPI_Test(&req_, &flag, &status));
+    }
     if (!flag) {
         return std::nullopt;
     }
@@ -686,8 +708,13 @@ void MPIRequest::cancel() {
     if (done_) {
         return;
     }
-    MPI_CHECK(MPI_Cancel(&req_));
-    MPI_CHECK(MPI_Request_free(&req_));
+    if (auto own = owner_.lock()) {
+        MPI_CHECK_REQUEST(own, comm_snapshot_, MPI_Cancel(&req_));
+        MPI_CHECK_REQUEST(own, comm_snapshot_, MPI_Request_free(&req_));
+    } else {
+        MPI_CHECK(MPI_Cancel(&req_));
+        MPI_CHECK(MPI_Request_free(&req_));
+    }
     done_ = true;
 }
 
@@ -947,7 +974,11 @@ RequestPtr MPIContext::isend(tt::stl::Span<std::byte> buf, Rank dest, Tag tag) c
             *tag,
             state->comm,
             &req));
-    return std::make_shared<MPIRequest>(req);
+    MPIRequestCommSnapshot snap;
+    snap.comm = state->comm;
+    snap.rank = state->rank;
+    snap.rank_hostnames = state->rank_hostnames;
+    return std::make_shared<MPIRequest>(req, weak_from_this(), std::move(snap));
 }
 
 RequestPtr MPIContext::irecv(tt::stl::Span<std::byte> buf, Rank src, Tag tag) const {
@@ -956,7 +987,11 @@ RequestPtr MPIContext::irecv(tt::stl::Span<std::byte> buf, Rank src, Tag tag) co
     MPI_Request req{};
     MPI_CHECK_STATE(
         state, MPI_Irecv(buf.data(), static_cast<int>(buf.size()), MPI_CHAR, *src, *tag, state->comm, &req));
-    return std::make_shared<MPIRequest>(req);
+    MPIRequestCommSnapshot snap;
+    snap.comm = state->comm;
+    snap.rank = state->rank;
+    snap.rank_hostnames = state->rank_hostnames;
+    return std::make_shared<MPIRequest>(req, weak_from_this(), std::move(snap));
 }
 
 /* ---- collectives ------------------------------------------------------- */
@@ -1295,10 +1330,6 @@ void MPIContext::set_failure_policy(FailurePolicy policy) {
     if (policy == FailurePolicy::FAULT_TOLERANT) {
         TT_THROW("FAULT_TOLERANT failure policy requires ULFM support which is not available in this build");
     }
-    this->comm_ = new_comm;
-    this->group_ = new_group;
-    this->rank_ = new_rank;
-    this->size_ = new_size;
 #endif
     failure_policy_.store(policy, std::memory_order_release);
 }
