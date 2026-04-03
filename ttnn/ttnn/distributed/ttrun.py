@@ -1174,9 +1174,15 @@ def normalize_rankfile_mpi_args(mpi_args: Optional[List[str]]) -> List[str]:
 
 
 def build_mpi_command(
-    config: TTRunConfig, program: List[str], mpi_args: Optional[List[str]] = None, debug_gdbserver: bool = False
+    config: TTRunConfig,
+    program: List[str],
+    mpi_args: Optional[List[str]] = None,
+    debug_gdbserver: bool = False,
+    launcher_env: Optional[dict[str, str]] = None,
 ) -> List[str]:
     """Build OpenMPI command with per-rank environment variables."""
+    if launcher_env is None:
+        launcher_env = get_launcher_environment()
     effective_mpi_args = normalize_rankfile_mpi_args(mpi_args)
 
     # Check if running in SLURM interactive session
@@ -1663,9 +1669,15 @@ def main(
                     "set matching MCA options)."
                 )
 
+    launcher_env = get_launcher_environment()
+
     # Build MPI command
     mpi_cmd = build_mpi_command(
-        config, program, effective_mpi_args if effective_mpi_args else None, debug_gdbserver=debug_gdbserver
+        config,
+        program,
+        effective_mpi_args if effective_mpi_args else None,
+        debug_gdbserver=debug_gdbserver,
+        launcher_env=launcher_env,
     )
 
     if verbose or dry_run:

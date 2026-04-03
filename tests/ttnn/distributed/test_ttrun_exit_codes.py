@@ -318,8 +318,9 @@ class TestPRRTEDetection:
     """Test _detect_openmpi_major_version and _get_abort_on_failure_mca_param."""
 
     def setup_method(self):
-        """Reset cached version between tests."""
+        """Reset cached version and derived MCA param between tests."""
         _ttrun_mod._detect_openmpi_major_version.cache_clear()
+        _ttrun_mod._get_abort_on_failure_mca_param.cache_clear()
 
     def test_detect_openmpi_5(self):
         """Standard OpenMPI 5.x output."""
@@ -385,7 +386,6 @@ class TestPRRTEDetection:
 
     def test_abort_param_openmpi_4(self):
         """OpenMPI 4 should use orte_ prefix."""
-        _ttrun_mod._detect_openmpi_major_version.cache_clear()
         mock_result = MagicMock()
         mock_result.stdout = "mpirun (Open MPI) 4.1.6\n"
         with patch("subprocess.run", return_value=mock_result):
