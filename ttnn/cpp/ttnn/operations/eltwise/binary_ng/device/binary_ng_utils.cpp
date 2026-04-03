@@ -170,14 +170,14 @@ OpConfig::OpConfig(BinaryOpType binary_op_type, std::in_place_type_t<EnumT>, std
             }
             break;
         case BinaryOpType::LT:
-            if (dtype != DataType::INT32) {
+            if (dtype != DataType::INT32 && dtype != DataType::UINT16) {
                 postprocess = unary::UnaryOpType::LTZ;
             } else {
                 binary_op = SfpuBinaryOp::LT;
             }
             break;
         case BinaryOpType::GT:
-            if (dtype != DataType::INT32) {
+            if (dtype != DataType::INT32 && dtype != DataType::UINT16) {
                 postprocess = unary::UnaryOpType::GTZ;
             } else {
                 binary_op = SfpuBinaryOp::GT;
@@ -472,8 +472,16 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
         case DEQUANT:
             return {"dequant_tile_init(get_arg_val<uint32_t>(QUANT_ZERO_POINT_RT_ARGS_IDX));", "dequant_tile"};
         case XLOGY: return {"xlogy_binary_tile_init();", "xlogy_binary_tile"};
-        case LT: return {"lt_int32_tile_init();", "lt_int32_tile"};
-        case GT: return {"gt_int32_tile_init();", "gt_int32_tile"};
+        case LT:
+            if (dtype == DataType::UINT16) {
+                return {"lt_binary_tile_init();", "lt_binary_tile"};
+            }
+            return {"lt_int32_tile_init();", "lt_int32_tile"};
+        case GT:
+            if (dtype == DataType::UINT16) {
+                return {"gt_binary_tile_init();", "gt_binary_tile"};
+            }
+            return {"gt_int32_tile_init();", "gt_int32_tile"};
         case GE: return {"ge_int32_tile_init();", "ge_int32_tile"};
         case LE: return {"le_int32_tile_init();", "le_int32_tile"};
         case EQ: return {"eq_binary_tile_init();", "eq_binary_tile"};
