@@ -449,9 +449,6 @@ void kernel_main() {
                                 }
 
                                 if (!is_first_w && overlap_w > 0 && h_rows_gathered > 0) {
-#if defined(PROFILE_ZONES)
-                                    DeviceZoneScopedN("r-shard-w-shift");
-#endif
                                     shift_retained_w_columns<
                                         C_in_block_bytes,
                                         H_shard_max_W_shard_max,
@@ -488,9 +485,6 @@ void kernel_main() {
                                         // Gather shard rows needed for this output h (incremental)
                                         const uint32_t h_needed = h_base + kH;
                                         if (h_needed > h_rows_gathered) {
-#if defined(PROFILE_ZONES)
-                                            DeviceZoneScopedN("r-shard-gather");
-#endif
                                             GATHER_ROWS(
                                                 shard_all_in_bounds,
                                                 in_reader,
@@ -510,9 +504,6 @@ void kernel_main() {
 
                                         // Vol2col for this (t, h) across all w
                                         {
-#if defined(PROFILE_ZONES)
-                                            DeviceZoneScopedN("r-vol2col-copy");
-#endif
                                             vol2col_shard_to_cb<
                                                 kT,
                                                 kH,
@@ -541,9 +532,6 @@ void kernel_main() {
                                 // DIRECT READER (for 1x1x1 or dilated kernels, no spatial reuse)
                                 // Push patches in TILE_HEIGHT-sized chunks to keep cb_vol2col small.
                                 // ============================================================
-#if defined(PROFILE_ZONES)
-                                DeviceZoneScopedN("r-direct-gather");
-#endif
                                 const uint32_t t_block_s_start = t_block * stride_t;
                                 const uint32_t t_block_s_end = t_block_end * stride_t;
                                 const uint32_t h_block_s_start = h_block * stride_h;

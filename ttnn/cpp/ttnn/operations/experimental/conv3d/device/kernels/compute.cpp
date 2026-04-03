@@ -187,9 +187,9 @@ void kernel_main() {
         for (uint32_t c_in_block = c_in_block_start; c_in_block < c_in_block_end; c_in_block++) {
             // Process only assigned C_out blocks
             for (uint32_t c_out_block = c_out_block_start; c_out_block < c_out_block_end; c_out_block++) {
-                // Wait for new weights and bias
-                cb_wait_front(cb_weight_tiled, weight_tiles);
-
+                // Bias must be ready before the first spatial block's reduction.
+                // Weight wait is deferred to right before matmul so the first
+                // tilize overlaps with BRISC's DRAM weight read.
                 if constexpr (use_bias) {
                     if (is_reducer) {
                         cb_wait_front(cb_bias_tiled, matmul_N_t);
@@ -229,6 +229,11 @@ void kernel_main() {
                                     if constexpr (use_fp32_partials) {
                                         pack_reconfig_data_format(cb_matmul_interm_tiled);
                                     }
+
+                                    // Wait for weights — deferred from upfront to here so
+                                    // the tilize above overlaps with BRISC's weight DRAM read.
+                                    // First call stalls; subsequent calls are instant.
+                                    cb_wait_front(cb_weight_tiled, weight_tiles);
 
                                     // Matmul one tile-row: 1 x K_t @ K_t x N_t -> 1 x N_t
                                     cb_wait_front(cb_vol2col_tiled, row_tiles);
