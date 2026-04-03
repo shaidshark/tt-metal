@@ -217,6 +217,9 @@ class GemmaAttentionTTNN:
         self._qkv_mc_config = None
         self._oproj_mc_config = None
 
+        # Pre-sliced cos/sin cache: avoid 2 slice + 2 deallocate per block (saves 792 ops)
+        self._cos_sin_cache = {}
+
     def forward(
         self,
         hidden_states: ttnn.Tensor,
@@ -303,29 +306,25 @@ class GemmaAttentionTTNN:
             memory_config=ttnn.L1_MEMORY_CONFIG,
         )
 
-        # OPTIMIZATION 3: Apply RoPE using native TTNN (split-half pattern)
-        # Slice cos/sin to match actual sequence length
-        cos_sliced = ttnn.slice(
-            self.cos_meta,
-            [0, 0, 0, 0],
-            [1, 1, seq_len, self.head_dim],
-        )
-        sin_sliced = ttnn.slice(
-            self.sin_meta,
-            [0, 0, 0, 0],
-            [1, 1, seq_len, self.head_dim],
-        )
+        # OPTIMIZATION: Pre-cached cos/sin slices (saves 4 ops per block × 198 blocks = 792 ops)
+        if seq_len not in self._cos_sin_cache:
+            self._cos_sin_cache[seq_len] = (
+                ttnn.slice(self.cos_meta, [0, 0, 0, 0], [1, 1, seq_len, self.head_dim]),
+                ttnn.slice(self.sin_meta, [0, 0, 0, 0], [1, 1, seq_len, self.head_dim]),
+            )
+        cos_sliced, sin_sliced = self._cos_sin_cache[seq_len]
 
-        # ttnn.experimental.rotary_embedding uses split-half pattern like Gemma
+        # Apply RoPE
         q_rope_padded = ttnn.experimental.rotary_embedding(q, cos_sliced, sin_sliced)
         k_rope_padded = ttnn.experimental.rotary_embedding(k, cos_sliced, sin_sliced)
 
-        ttnn.deallocate(cos_sliced)
-        ttnn.deallocate(sin_sliced)
-
-        # rotary_embedding pads output to tile boundary, slice back to original seq_len
-        q_rope = ttnn.slice(q_rope_padded, [0, 0, 0, 0], [batch_size, self.num_heads, seq_len, self.head_dim])
-        k_rope = ttnn.slice(k_rope_padded, [0, 0, 0, 0], [batch_size, self.num_kv_heads, seq_len, self.head_dim])
+        # rotary_embedding pads output to tile boundary — skip slice if already correct size
+        if q_rope_padded.shape[2] == seq_len:
+            q_rope = q_rope_padded
+            k_rope = k_rope_padded
+        else:
+            q_rope = ttnn.slice(q_rope_padded, [0, 0, 0, 0], [batch_size, self.num_heads, seq_len, self.head_dim])
+            k_rope = ttnn.slice(k_rope_padded, [0, 0, 0, 0], [batch_size, self.num_kv_heads, seq_len, self.head_dim])
 
         # Handle KV cache
         if past_key_value is not None:
@@ -608,8 +607,9 @@ class GemmaMLPTTNN:
                 output = ttnn.concat([output, output_chunks[i]], dim=2, memory_config=ttnn.L1_MEMORY_CONFIG)
                 ttnn.deallocate(output_chunks[i])
 
-        # Move final output to L1
-        output = ttnn.to_memory_config(output, memory_config=ttnn.L1_MEMORY_CONFIG)
+        # Move final output to L1 (skip if already there)
+        if output.memory_config() != ttnn.L1_MEMORY_CONFIG:
+            output = ttnn.to_memory_config(output, memory_config=ttnn.L1_MEMORY_CONFIG)
 
         # Reshape back to 3D if input was 3D
         if was_3d:
