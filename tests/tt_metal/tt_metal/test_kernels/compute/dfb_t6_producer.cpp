@@ -13,6 +13,9 @@ void kernel_main() {
     // only posts credits so the DM consumer knows data is available.
     const uint32_t num_entries_per_producer = get_compile_time_arg_val(1);
 
+    experimental::DataflowBuffer dfb(0);
+
+#ifdef ARCH_QUASAR
     // RTA layout mirrors dfb_producer.cpp: [producer_mask, chunk_offset]
     // chunk_offset (RTA[1]) is unused since Tensix doesn't read from DRAM.
     uint32_t producer_mask = get_arg_val<uint32_t>(0);
@@ -20,8 +23,6 @@ void kernel_main() {
     // Compute which logical producer slot this TRISC occupies within the mask.
     uint32_t trisc_id     = static_cast<uint32_t>(ckernel::csr_read<ckernel::CSR::TRISC_ID>());
     uint32_t producer_idx = static_cast<uint32_t>(__builtin_popcount(producer_mask & ((1u << trisc_id) - 1u)));
-
-    experimental::DataflowBuffer dfb(0);
 
     // DPRINT << "t6 producer trisc_id: " << trisc_id << " producer_idx: " << producer_idx
     //        << " num_entries_per_producer: " << num_entries_per_producer << ENDL();
@@ -34,4 +35,11 @@ void kernel_main() {
     DPRINT << "PFW" << ENDL();
     dfb.finish();
     DPRINT << "PFD" << ENDL();
+#else
+    for (uint32_t tile_id = 0; tile_id < num_entries_per_producer; tile_id++) {
+        dfb.reserve_back(1);
+        dfb.push_back(1);
+    }
+    dfb.finish();
+#endif
 }

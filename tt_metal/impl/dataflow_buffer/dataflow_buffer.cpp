@@ -60,9 +60,9 @@ void BindDataflowBufferToProducerConsumerKernels(Program& program, uint32_t dfb_
         for (DataMovementProcessor dm : producer_dm_riscvs) {
             dfb->config.producer_risc_mask |= (1u << static_cast<std::underlying_type_t<DataMovementProcessor>>(dm));
         }
-    } else if (auto wh_dm_producer = std::dynamic_pointer_cast<DataMovementKernel>(producer_kernel)) {
+    } else if (auto gen1_dm_producer = std::dynamic_pointer_cast<DataMovementKernel>(producer_kernel)) {
         // WH/BH DataMovementKernel: RISCV_0 = BRISC (bit 0), RISCV_1 = NCRISC (bit 1)
-        const DataMovementConfig& dm_config = std::get<DataMovementConfig>(wh_dm_producer->config());
+        const DataMovementConfig dm_config = std::get<DataMovementConfig>(gen1_dm_producer->config());
         dfb->config.producer_risc_mask |= (1u << static_cast<std::underlying_type_t<DataMovementProcessor>>(dm_config.processor));
     } else if (std::dynamic_pointer_cast<ComputeKernel>(producer_kernel)) {
         // WH/BH ComputeKernel: bit 2 = Tensix
@@ -88,9 +88,9 @@ void BindDataflowBufferToProducerConsumerKernels(Program& program, uint32_t dfb_
         for (DataMovementProcessor dm : consumer_dm_riscvs) {
             dfb->config.consumer_risc_mask |= (1u << static_cast<std::underlying_type_t<DataMovementProcessor>>(dm));
         }
-    } else if (auto wh_dm_consumer = std::dynamic_pointer_cast<DataMovementKernel>(consumer_kernel)) {
+    } else if (auto gen1_dm_consumer = std::dynamic_pointer_cast<DataMovementKernel>(consumer_kernel)) {
         // WH/BH DataMovementKernel: RISCV_0 = BRISC (bit 0), RISCV_1 = NCRISC (bit 1)
-        const DataMovementConfig& dm_config = std::get<DataMovementConfig>(wh_dm_consumer->config());
+        const DataMovementConfig dm_config = std::get<DataMovementConfig>(gen1_dm_consumer->config());
         dfb->config.consumer_risc_mask |= (1u << static_cast<std::underlying_type_t<DataMovementProcessor>>(dm_config.processor));
     } else if (std::dynamic_pointer_cast<ComputeKernel>(consumer_kernel)) {
         // WH/BH ComputeKernel: bit 2 = Tensix
@@ -98,7 +98,6 @@ void BindDataflowBufferToProducerConsumerKernels(Program& program, uint32_t dfb_
     } else {
         TT_FATAL(false, "Unsupported kernel type for DFB consumer");
     }
-
 }
 
 namespace detail {
@@ -526,6 +525,7 @@ uint32_t finalize_dfbs(
         dfb_size = std::max(dfb_size, kg_dfb_size);
     }
 
+    // try to remove this
     dfb_size = tt::align(
         dfb_size, 64);  // workaround where non-64 byte aligned writes on sim seem to get zero padded to 64 bytes
 
@@ -566,6 +566,17 @@ uint32_t ProgramImpl::add_dataflow_buffer(const CoreRangeSet& core_range_set, co
     auto dfb = std::make_shared<DataflowBufferImpl>();
 
     dfb->id = static_cast<uint32_t>(this->dataflow_buffers_.size());
+
+    // DFB IDs are auto-assigned contiguously from 0, so enforce the limit here.
+    if (!MetalContext::instance().hal().has_tile_counter_registers()) {
+        uint32_t max_dfb_id = MetalContext::instance().hal().get_arch_num_circular_buffers();
+        TT_FATAL(
+            dfb->id < max_dfb_id,
+            "Cannot create DFB {}: WH/BH supports at most {} dataflow buffers",
+            dfb->id,
+            max_dfb_id);
+    }
+
     dfb->core_ranges = core_range_set.merge_ranges();
     dfb->config = config;
 
@@ -638,9 +649,9 @@ void ProgramImpl::finalize_dataflow_buffer_configs() {
         return;
     }
 
-    // On WH/BH there are no tile counters or remapper hardware. DFBs are functionally
-    // identical to CBs on these architectures: just mark configs finalized and create a
-    // single dummy group per DFB so allocate_dataflow_buffers() can fill in the L1 address.
+    // On WH/BH there are no tile counters or remapper hardware.
+    // Mark configs finalized and create a single dummy group per DFB so allocate_dataflow_buffers() can fill in the L1
+    // address.
     if (!MetalContext::instance().hal().has_tile_counter_registers()) {
         for (auto& dfb : this->dataflow_buffers_) {
             if (dfb->configs_finalized) {
@@ -648,16 +659,16 @@ void ProgramImpl::finalize_dataflow_buffer_configs() {
             }
             dfb->risc_mask = dfb->config.producer_risc_mask | dfb->config.consumer_risc_mask;
 
-            DfbGroup wh_group;
+            DfbGroup group;
             for (const CoreRange& cr : dfb->core_ranges.ranges()) {
                 for (auto x = cr.start_coord.x; x <= cr.end_coord.x; x++) {
                     for (auto y = cr.start_coord.y; y <= cr.end_coord.y; y++) {
-                        wh_group.l1_by_core.emplace_back(CoreCoord(x, y), 0u);
+                        group.l1_by_core.emplace_back(CoreCoord(x, y), 0u);
                     }
                 }
             }
-            wh_group.core_ranges = dfb->core_ranges;
-            dfb->groups.push_back(std::move(wh_group));
+            group.core_ranges = dfb->core_ranges;
+            dfb->groups.push_back(std::move(group));
             dfb->configs_finalized = true;
         }
         return;
@@ -1266,6 +1277,59 @@ std::vector<std::shared_ptr<tt::tt_metal::experimental::dfb::detail::DataflowBuf
         }
     }
     return dfbs_on_core;
+}
+
+std::vector<CoreRange> ProgramImpl::dataflow_buffers_unique_coreranges() const {
+    std::vector<CoreRange> core_ranges;
+    for (const auto& dfb : dataflow_buffers_) {
+        for (const CoreRange& core_range : dfb->core_ranges.ranges()) {
+            if (std::find(core_ranges.begin(), core_ranges.end(), core_range) == core_ranges.end()) {
+                core_ranges.push_back(core_range);
+            }
+        }
+    }
+
+    // Fast path: if no ranges overlap, return as-is.
+    bool has_overlap = false;
+    for (size_t i = 0; i < core_ranges.size() && !has_overlap; ++i) {
+        for (size_t j = i + 1; j < core_ranges.size(); ++j) {
+            if (core_ranges[i].intersects(core_ranges[j])) {
+                has_overlap = true;
+                break;
+            }
+        }
+    }
+    if (!has_overlap) {
+        return core_ranges;
+    }
+
+    // Make ranges non-overlapping so each core is targeted by exactly one multicast
+    // during DFB config dispatch.  Same A\B / A∩B / B\A splitting as CBs.
+    std::vector<CoreRange> result = std::move(core_ranges);
+    size_t i = 0;
+    while (i < result.size()) {
+        size_t j = i + 1;
+        for (; j < result.size(); ++j) {
+            if (result[i].intersects(result[j])) {
+                break;
+            }
+        }
+        if (j == result.size()) {
+            ++i;
+            continue;
+        }
+        CoreRangeSet a_set(result[i]), b_set(result[j]);
+        result.erase(result.begin() + j);
+        result.erase(result.begin() + i);
+        auto a_only = a_set.subtract(b_set);
+        auto b_only = b_set.subtract(a_set);
+        auto common = a_set.intersection(b_set);
+        result.insert(result.end(), a_only.ranges().begin(), a_only.ranges().end());
+        result.insert(result.end(), b_only.ranges().begin(), b_only.ranges().end());
+        result.insert(result.end(), common.ranges().begin(), common.ranges().end());
+        i = 0;
+    }
+    return result;
 }
 
 void ProgramImpl::set_dfb_data_fmt(const std::vector<CoreRange>& crs, JitBuildOptions& build_options) const {

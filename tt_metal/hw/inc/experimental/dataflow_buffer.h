@@ -18,6 +18,8 @@
 
 #ifndef COMPILE_FOR_TRISC
 #include "experimental/noc.h"
+#include "tools/profiler/noc_debugging_metadata.hpp"
+#include "tools/profiler/noc_debugging_profiler.hpp"
 #endif
 
 #include "api/debug/assert.h"
@@ -48,17 +50,30 @@ public:
     void pop_front(uint16_t num_entries) { pop_front_impl(num_entries); }
     // Explicit sync APIs end
 
-    // Implicit sync APIs
 #ifdef ARCH_QUASAR
 #ifndef COMPILE_FOR_TRISC
+    // Implicit sync APIs
     template <typename Src>
     void read_in(const Noc& noc, const Src& src, const typename noc_traits_t<Src>::src_args_type& src_args);
 
     template <typename Dst>
     void write_out(const Noc& noc, const Dst& dst, const typename noc_traits_t<Dst>::dst_args_type& dst_args);
-#endif
-#endif  // ARCH_QUASAR
     // Implicit sync APIs end
+#endif
+#else  // tt-1xx
+#ifndef COMPILE_FOR_TRISC
+    bool pages_reservable_at_back(int32_t num_pages) const;
+    bool pages_available_at_front(int32_t num_pages) const;
+#ifdef DATA_FORMATS_DEFINED
+    uint32_t get_tile_size() const;
+    uint32_t get_tile_hw() const;
+    DataFormat get_dataformat() const;
+#endif
+#else  // trisc
+    uint32_t get_tile_address(uint32_t tile_index);
+    uint32_t read_tile_value(uint32_t tile_index, uint32_t element_offset);
+#endif
+#endif
 
     void finish() { finish_impl(); }
 

@@ -46,7 +46,9 @@ void kernel_main() {
                                      : chunk_offset + tile_id * num_producers + producer_idx;
         DPRINT << "producer tile id " << tile_id << " page id " << page_id << ENDL();
         if constexpr (implicit_sync) {
+#ifdef ARCH_QUASAR
             dfb.read_in(noc, tensor_accessor, {.page_id = page_id});
+#endif
         } else {
             dfb.reserve_back(1);
             noc.async_read(tensor_accessor, dfb, entry_size, {.page_id = page_id}, {});

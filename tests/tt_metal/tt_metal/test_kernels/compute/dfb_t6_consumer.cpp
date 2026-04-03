@@ -18,6 +18,7 @@ void kernel_main() {
 
     experimental::DataflowBuffer dfb(logical_dfb_id);
 
+#ifdef ARCH_QUASAR
     // DPRINT << "t6 consumer trisc_id: " << trisc_id << " consumer_idx: " << consumer_idx
     //        << " num_entries_per_consumer: " << num_entries_per_consumer << ENDL();
 
@@ -33,4 +34,11 @@ void kernel_main() {
     DPRINT << "CBWW" << ENDL();
     dfb.finish();
     DPRINT << "CBWD" << ENDL();
+#else
+    for (uint32_t tile_id = 0; tile_id < num_entries_per_consumer; tile_id++) {
+        dfb.wait_front(1);
+        dfb.pop_front(1);
+    }
+    dfb.finish();
+#endif
 }

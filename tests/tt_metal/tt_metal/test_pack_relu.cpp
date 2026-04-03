@@ -82,14 +82,14 @@ static void run_pack_relu_test(IDevice* dev, uint32_t relu_config, const std::fu
         "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_reader_unary.cpp",
         core,
         tt_metal::experimental::quasar::QuasarDataMovementConfig{
-            .num_threads_per_cluster = 1, .compile_args = {l1_input_dfb}});
+            .num_threads_per_cluster = 1, .compile_args = {l1_input_dfb, /*use_dfbs=*/false}});
 
     KernelHandle writer = tt_metal::experimental::quasar::CreateKernel(
         program,
         "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_writer_unary.cpp",
         core,
         tt_metal::experimental::quasar::QuasarDataMovementConfig{
-            .num_threads_per_cluster = 1, .compile_args = {l1_output_dfb}});
+            .num_threads_per_cluster = 1, .compile_args = {l1_output_dfb, /*use_dfbs=*/false}});
 
     KernelHandle compute = CreateKernel(
         program,
