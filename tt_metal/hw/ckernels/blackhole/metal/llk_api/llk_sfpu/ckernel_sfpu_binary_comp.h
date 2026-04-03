@@ -150,6 +150,7 @@ sfpi_inline sfpi::vFloat binary_comp_fp32_equal_mask(sfpi::vFloat in0, sfpi::vFl
         ((in0_bits == in1_bits) && is_inf(in0_abs))) {  // Handle +inf/-inf bit patterns
         mask = kTrue;
     }
+    v_endif;
     v_if(is_nan(in0_abs) || is_nan(in1_abs)) { mask = kFalse; }
     v_endif;
     return mask;
