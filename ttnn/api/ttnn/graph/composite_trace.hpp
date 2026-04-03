@@ -11,7 +11,7 @@
 
 namespace ttnn::graph {
 
-class ScopedCompositeTrace {
+class  [[nodiscard]] ScopedCompositeTrace {
 public:
     template <class... Args>
     explicit ScopedCompositeTrace(std::string_view name, Args&&... args) {
